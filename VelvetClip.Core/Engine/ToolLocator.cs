@@ -16,6 +16,16 @@ public static class ToolLocator
         return Path.Combine(baseDir, "tools");
     }
 
+    private static readonly string[] AllowedToolSubdirs =
+    {
+        "",
+        "bin",
+        "ffmpeg",
+        Path.Combine("ffmpeg", "bin"),
+        "rife",
+        "rife-ncnn-vulkan"
+    };
+
     public static string? LocateBinary(string binaryBaseName, string toolsDirectory)
     {
         bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
@@ -23,27 +33,21 @@ public static class ToolLocator
             ? binaryBaseName + ".exe"
             : binaryBaseName;
 
-        // 1. Direct or nested inside local portable tools/ directory
+        // 1. Direct or known subdirectories inside local portable tools/ directory
         if (Directory.Exists(toolsDirectory))
         {
-            string direct = Path.Combine(toolsDirectory, fileName);
-            if (File.Exists(direct))
+            string fullToolsRoot = Path.GetFullPath(toolsDirectory);
+            foreach (var sub in AllowedToolSubdirs)
             {
-                return direct;
-            }
+                string candidate = Path.GetFullPath(
+                    string.IsNullOrEmpty(sub)
+                        ? Path.Combine(fullToolsRoot, fileName)
+                        : Path.Combine(fullToolsRoot, sub, fileName));
 
-            try
-            {
-                var found = Directory.EnumerateFiles(toolsDirectory, fileName, SearchOption.AllDirectories)
-                    .FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(found))
+                if (candidate.StartsWith(fullToolsRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(candidate))
                 {
-                    return found;
+                    return candidate;
                 }
-            }
-            catch
-            {
-                // Ignore permission errors during recursive lookup
             }
         }
 
@@ -101,7 +105,8 @@ public static class ToolLocator
 
             try
             {
-                foreach (var dir in Directory.EnumerateDirectories(root, "rife*", SearchOption.AllDirectories))
+                // Bounded top-level scan under known model roots only
+                foreach (var dir in Directory.EnumerateDirectories(root, "rife*", SearchOption.TopDirectoryOnly))
                 {
                     if (ContainsModelWeights(dir))
                     {

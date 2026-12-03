@@ -16,12 +16,46 @@ public sealed class VideoPipelineEngine
         _logger = logger;
     }
 
+    private static readonly string[] BlockedProtocolPrefixes =
+    {
+        "http:", "https:", "ftp:", "file:", "concat:", "pipe:", "subfile:", "crypto:", "data:", "rtmp:", "rtsp:", "tcp:", "udp:"
+    };
+
+    public static string ValidateLocalInputPath(string inputPath)
+    {
+        if (string.IsNullOrWhiteSpace(inputPath))
+        {
+            throw new ArgumentException("Input file path cannot be empty.", nameof(inputPath));
+        }
+
+        string trimmed = inputPath.Trim();
+        if (trimmed.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0)
+        {
+            throw new ArgumentException("Input file path contains invalid control characters.", nameof(inputPath));
+        }
+
+        if (trimmed.Contains("://", StringComparison.Ordinal) ||
+            BlockedProtocolPrefixes.Any(p => trimmed.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException("Remote URLs and FFmpeg protocol URIs are not permitted; provide a local file path.", nameof(inputPath));
+        }
+
+        string fullPath = Path.GetFullPath(trimmed);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException("Input clip file does not exist.", fullPath);
+        }
+
+        return fullPath;
+    }
+
     public async Task<VideoProbeInfo> ProbeAsync(
         string ffprobePath,
         string inputPath,
         CancellationToken cancellationToken = default)
     {
-        var spec = EncoderCommandBuilder.BuildFfprobeCommand(ffprobePath, inputPath);
+        string safeInput = ValidateLocalInputPath(inputPath);
+        var spec = EncoderCommandBuilder.BuildFfprobeCommand(ffprobePath, safeInput);
         _logger.Info($"Probing clip: {spec.ToCommandLineString()}");
 
         var res = await ProcessRunner.RunBufferedAsync(spec, cancellationToken).ConfigureAwait(false);
@@ -30,8 +64,8 @@ public sealed class VideoPipelineEngine
             throw new InvalidOperationException($"ffprobe failed (exit {res.ExitCode}): {res.StdErr.Trim()}");
         }
 
-        long? size = File.Exists(inputPath) ? new FileInfo(inputPath).Length : null;
-        return FfprobeParser.Parse(res.StdOut, inputPath, size);
+        long? size = File.Exists(safeInput) ? new FileInfo(safeInput).Length : null;
+        return FfprobeParser.Parse(res.StdOut, safeInput, size);
     }
 
     public async Task<string?> ExtractThumbnailAsync(
@@ -41,7 +75,8 @@ public sealed class VideoPipelineEngine
         string outputImagePath,
         CancellationToken cancellationToken = default)
     {
-        var spec = EncoderCommandBuilder.BuildThumbnailSeekCommand(ffmpegPath, inputPath, position, outputImagePath);
+        string safeInput = ValidateLocalInputPath(inputPath);
+        var spec = EncoderCommandBuilder.BuildThumbnailSeekCommand(ffmpegPath, safeInput, position, outputImagePath);
         var res = await ProcessRunner.RunBufferedAsync(spec, cancellationToken).ConfigureAwait(false);
         return res.ExitCode == 0 && File.Exists(outputImagePath) ? outputImagePath : null;
     }
@@ -58,11 +93,14 @@ public sealed class VideoPipelineEngine
             throw new InvalidOperationException("FFmpeg is missing. Place ffmpeg.exe and ffprobe.exe in tools/ or run Auto-Setup.");
         }
 
+        string safeInput = ValidateLocalInputPath(settings.InputPath);
+        settings = settings with { InputPath = safeInput };
+
         var stopwatch = Stopwatch.StartNew();
         var encoder = EncoderCommandBuilder.SelectEncoder(env.AvailableEncoders, settings.Codec, settings.QualityPreset);
         string outputPath = string.IsNullOrWhiteSpace(settings.OutputPath)
-            ? EncoderCommandBuilder.BuildDefaultOutputPath(settings.InputPath, settings, encoder)
-            : settings.OutputPath;
+            ? EncoderCommandBuilder.BuildDefaultOutputPath(safeInput, settings, encoder)
+            : Path.GetFullPath(settings.OutputPath);
 
         // Mode 3A: Instant Copy Trim (Zero re-encode)
         if (settings.QualityPreset == QualityPreset.InstantCopy)

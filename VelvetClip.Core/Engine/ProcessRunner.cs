@@ -57,7 +57,7 @@ public static class ProcessRunner
         catch (OperationCanceledException)
         {
             TryKillProcessTree(process);
-            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); }
             catch { /* Ignore stream drain errors after kill */ }
             throw;
         }

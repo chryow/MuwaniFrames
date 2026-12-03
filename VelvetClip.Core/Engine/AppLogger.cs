@@ -17,9 +17,17 @@ public sealed class AppLogger
 
     public AppLogger(string? logDirectory = null)
     {
-        LogDirectory = string.IsNullOrWhiteSpace(logDirectory)
-            ? AppContext.BaseDirectory
-            : logDirectory;
+        if (!string.IsNullOrWhiteSpace(logDirectory))
+        {
+            LogDirectory = logDirectory;
+        }
+        else
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            LogDirectory = !string.IsNullOrWhiteSpace(localAppData)
+                ? Path.Combine(localAppData, "VelvetClip", "logs")
+                : AppContext.BaseDirectory;
+        }
         MainLogPath = Path.Combine(LogDirectory, "velvetclip.log");
         CrashLogPath = Path.Combine(LogDirectory, "crash.log");
     }

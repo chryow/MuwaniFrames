@@ -21,6 +21,7 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _thumbCts;
     private readonly System.Windows.Forms.Timer _thumbDebounceTimer;
     private TimeSpan _pendingThumbPosition;
+    private readonly string _thumbSessionDir;
     private readonly string _thumbTempPath;
     private bool _updatingTrimText;
 
@@ -70,7 +71,9 @@ public sealed class MainForm : Form
     {
         _logger = logger;
         _engine = new VideoPipelineEngine(logger);
-        _thumbTempPath = Path.Combine(Path.GetTempPath(), $"velvetclip_thumb_{Environment.ProcessId}.jpg");
+        _thumbSessionDir = Path.Combine(Path.GetTempPath(), $"velvetclip_preview_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_thumbSessionDir);
+        _thumbTempPath = Path.Combine(_thumbSessionDir, "preview.jpg");
 
         _thumbDebounceTimer = new System.Windows.Forms.Timer { Interval = 140 };
         _thumbDebounceTimer.Tick += async (_, _) =>
@@ -749,15 +752,17 @@ public sealed class MainForm : Form
 
     private void OnOpenToolsFolder(object? sender, EventArgs e)
     {
-        string toolsDir = _env?.ToolsDirectory ?? ToolLocator.GetDefaultToolsDirectory();
+        string toolsDir = Path.GetFullPath(_env?.ToolsDirectory ?? ToolLocator.GetDefaultToolsDirectory());
         Directory.CreateDirectory(toolsDir);
         try
         {
-            Process.Start(new ProcessStartInfo
+            var psi = new ProcessStartInfo
             {
-                FileName = toolsDir,
-                UseShellExecute = true
-            });
+                FileName = "explorer.exe",
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(toolsDir);
+            Process.Start(psi);
         }
         catch (Exception ex)
         {
@@ -1239,21 +1244,30 @@ public sealed class MainForm : Form
 
         try
         {
-            if (File.Exists(_lastOutputPath))
+            string fullPath = Path.GetFullPath(_lastOutputPath);
+            if (File.Exists(fullPath))
             {
-                Process.Start(new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = "explorer.exe",
-                    Arguments = $"/select,\"{_lastOutputPath}\"",
-                    UseShellExecute = true
-                });
+                    UseShellExecute = false
+                };
+                psi.ArgumentList.Add("/select,");
+                psi.ArgumentList.Add(fullPath);
+                Process.Start(psi);
             }
             else
             {
-                string? dir = Path.GetDirectoryName(_lastOutputPath);
-                if (!string.IsNullOrWhiteSpace(dir))
+                string? dir = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
                 {
-                    Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "explorer.exe",
+                        UseShellExecute = false
+                    };
+                    psi.ArgumentList.Add(dir);
+                    Process.Start(psi);
                 }
             }
         }
@@ -1274,9 +1288,9 @@ public sealed class MainForm : Form
 
         try
         {
-            if (File.Exists(_thumbTempPath))
+            if (Directory.Exists(_thumbSessionDir))
             {
-                File.Delete(_thumbTempPath);
+                Directory.Delete(_thumbSessionDir, recursive: true);
             }
         }
         catch
