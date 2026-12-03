@@ -1,8 +1,9 @@
 namespace VelvetClip.Core.Engine;
 
 /// <summary>
-/// Splits trimmed clips into bounded temporal chunks (~3s) to cap SSD scratch usage and
-/// applies the automatic high-FPS (>= 240fps) shortcut to skip RIFE when unneeded.
+/// Splits each kept timeline segment independently into bounded temporal chunks (~3s) to cap SSD scratch usage,
+/// applies the automatic high-FPS (>= 240fps) shortcut, and guarantees zero tail overlap on the final chunk of
+/// every kept segment so RIFE and tmix never morph across a jump cut.
 /// </summary>
 public static class ChunkPlanner
 {
@@ -14,14 +15,10 @@ public static class ChunkPlanner
         ArgumentNullException.ThrowIfNull(probe);
         ArgumentNullException.ThrowIfNull(settings);
 
-        TimeSpan trimStart = settings.TrimStart < TimeSpan.Zero ? TimeSpan.Zero : settings.TrimStart;
-        TimeSpan trimEnd = settings.TrimEnd <= TimeSpan.Zero || settings.TrimEnd > probe.Duration
-            ? probe.Duration
-            : settings.TrimEnd;
-
-        if (trimEnd <= trimStart)
+        IReadOnlyList<TimeRange> keptSegments = settings.GetEffectiveKeptSegments(probe.Duration);
+        if (keptSegments.Count == 0)
         {
-            throw new ArgumentException("Trim end must be greater than trim start.");
+            throw new ArgumentException("At least one valid kept segment is required.");
         }
 
         double sourceFps = probe.FrameRate > 1.0 ? probe.FrameRate : 60.0;
@@ -69,84 +66,108 @@ public static class ChunkPlanner
             ? 1
             : Math.Max(2, (int)Math.Round(effectiveHighFps / outputFps, MidpointRounding.AwayFromZero));
 
-        // Build non-overlapping logical temporal segments covering [trimStart, trimEnd] with exact continuity.
-        // Non-final RIFE chunks extract 1 extra source frame at the tail (chunkEnd + 1 / sourceFps)
-        // so RIFE + tmix interpolate seamlessly across the chunk boundary, then cap output to ExactOutputFrames.
-        var totalDuration = trimEnd - trimStart;
-        var segments = new List<ChunkSegment>();
+        // Plan chunks independently per kept segment.
+        // Only non-final chunks *within the same kept segment* receive the 1-frame tail overlap.
+        // The final chunk of every segment strictly has zero tail overlap to prevent cross-cut morphing.
+        var rawChunks = new List<ChunkSegment>();
         TimeSpan oneSourceFrame = TimeSpan.FromSeconds(1.0 / sourceFps);
+        int totalKeptSegments = keptSegments.Count;
 
-        if (effectiveRifeMultiplier > 1)
+        for (int segIdx = 0; segIdx < totalKeptSegments; segIdx++)
         {
-            double totalSec = totalDuration.TotalSeconds;
-            int chunkCount = Math.Max(1, (int)Math.Ceiling(totalSec / chunkLenSec));
+            var kept = keptSegments[segIdx];
+            var segTotalDuration = kept.Duration;
 
-            // Avoid a tiny sliver final chunk (< 0.35s) by merging it into the previous chunk when there are >= 2 chunks.
-            if (chunkCount > 1)
+            if (effectiveRifeMultiplier > 1)
             {
-                double remainder = totalSec - ((chunkCount - 1) * chunkLenSec);
-                if (remainder > 0 && remainder < 0.35)
+                double segSec = segTotalDuration.TotalSeconds;
+                int chunkCount = Math.Max(1, (int)Math.Ceiling(segSec / chunkLenSec));
+
+                // Merge tiny trailing slivers (< 0.35s) within the same kept segment
+                if (chunkCount > 1)
                 {
-                    chunkCount--;
+                    double remainder = segSec - ((chunkCount - 1) * chunkLenSec);
+                    if (remainder > 0 && remainder < 0.35)
+                    {
+                        chunkCount--;
+                    }
+                }
+
+                TimeSpan cursor = kept.Start;
+                for (int c = 0; c < chunkCount; c++)
+                {
+                    bool isFinalInSegment = c == chunkCount - 1;
+                    TimeSpan nextEnd = isFinalInSegment
+                        ? kept.End
+                        : TimeSpan.FromSeconds(Math.Min(kept.End.TotalSeconds, cursor.TotalSeconds + chunkLenSec));
+
+                    TimeSpan chunkDuration = nextEnd - cursor;
+                    bool hasTailOverlap = !isFinalInSegment;
+                    TimeSpan extractionDuration = hasTailOverlap ? chunkDuration + oneSourceFrame : chunkDuration;
+
+                    // Never exceed the kept segment's end boundary!
+                    if (cursor + extractionDuration > kept.End)
+                    {
+                        extractionDuration = kept.End - cursor;
+                    }
+
+                    int estimatedFrames = Math.Max(2, (int)Math.Round(extractionDuration.TotalSeconds * sourceFps));
+                    int exactOutputFrames = Math.Max(1, (int)Math.Round(chunkDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
+
+                    rawChunks.Add(new ChunkSegment(
+                        Index: 0,
+                        TotalChunks: 0,
+                        Start: cursor,
+                        Duration: chunkDuration,
+                        EstimatedSourceFrames: estimatedFrames,
+                        ExtractionDurationOverride: extractionDuration,
+                        HasTailOverlap: hasTailOverlap,
+                        ExactOutputFrames: exactOutputFrames,
+                        SegmentIndex: segIdx + 1,
+                        TotalSegments: totalKeptSegments,
+                        ChunkIndexInSegment: c + 1,
+                        ChunksInSegment: chunkCount));
+
+                    cursor = nextEnd;
                 }
             }
-
-            TimeSpan cursor = trimStart;
-            for (int i = 0; i < chunkCount; i++)
+            else
             {
-                bool isFinal = i == chunkCount - 1;
-                TimeSpan nextEnd = isFinal
-                    ? trimEnd
-                    : TimeSpan.FromSeconds(Math.Min(trimEnd.TotalSeconds, cursor.TotalSeconds + chunkLenSec));
-
-                TimeSpan segDuration = nextEnd - cursor;
-                bool hasTailOverlap = !isFinal;
-                TimeSpan extractionDuration = hasTailOverlap ? segDuration + oneSourceFrame : segDuration;
-
-                if (probe.Duration > TimeSpan.Zero && cursor + extractionDuration > probe.Duration)
-                {
-                    extractionDuration = probe.Duration - cursor;
-                }
-
-                int estimatedFrames = Math.Max(2, (int)Math.Round(extractionDuration.TotalSeconds * sourceFps));
-                int exactOutputFrames = Math.Max(1, (int)Math.Round(segDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
-
-                segments.Add(new ChunkSegment(
-                    Index: i + 1,
-                    TotalChunks: chunkCount,
-                    Start: cursor,
-                    Duration: segDuration,
+                int estimatedFrames = Math.Max(1, (int)Math.Round(segTotalDuration.TotalSeconds * sourceFps));
+                int exactOutputFrames = Math.Max(1, (int)Math.Round(segTotalDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
+                rawChunks.Add(new ChunkSegment(
+                    Index: 0,
+                    TotalChunks: 0,
+                    Start: kept.Start,
+                    Duration: segTotalDuration,
                     EstimatedSourceFrames: estimatedFrames,
-                    ExtractionDurationOverride: extractionDuration,
-                    HasTailOverlap: hasTailOverlap,
-                    ExactOutputFrames: exactOutputFrames));
-
-                cursor = nextEnd;
+                    ExtractionDurationOverride: segTotalDuration,
+                    HasTailOverlap: false,
+                    ExactOutputFrames: exactOutputFrames,
+                    SegmentIndex: segIdx + 1,
+                    TotalSegments: totalKeptSegments,
+                    ChunkIndexInSegment: 1,
+                    ChunksInSegment: 1));
             }
         }
-        else
+
+        // Assign final sequential global chunk indices across all kept segments
+        int totalChunks = rawChunks.Count;
+        var indexedChunks = new List<ChunkSegment>(totalChunks);
+        for (int i = 0; i < totalChunks; i++)
         {
-            int estimatedFrames = Math.Max(1, (int)Math.Round(totalDuration.TotalSeconds * sourceFps));
-            int exactOutputFrames = Math.Max(1, (int)Math.Round(totalDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
-            segments.Add(new ChunkSegment(
-                Index: 1,
-                TotalChunks: 1,
-                Start: trimStart,
-                Duration: totalDuration,
-                EstimatedSourceFrames: estimatedFrames,
-                ExtractionDurationOverride: totalDuration,
-                HasTailOverlap: false,
-                ExactOutputFrames: exactOutputFrames));
+            indexedChunks.Add(rawChunks[i] with { Index = i + 1, TotalChunks = totalChunks });
         }
 
         return new ChunkPlan(
-            Segments: segments,
-            TrimStart: trimStart,
-            TrimEnd: trimEnd,
+            Segments: indexedChunks,
+            TrimStart: keptSegments[0].Start,
+            TrimEnd: keptSegments[^1].End,
             RifeMultiplier: effectiveRifeMultiplier,
             SkipRifeShortcut: skipRifeShortcut,
             EffectiveHighFps: effectiveHighFps,
             BlendFactor: blendFactor,
-            ShortcutReason: shortcutReason);
+            ShortcutReason: shortcutReason,
+            KeptSegmentsOverride: keptSegments);
     }
 }

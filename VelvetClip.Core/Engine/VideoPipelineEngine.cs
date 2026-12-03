@@ -4,8 +4,9 @@ using System.Text;
 namespace VelvetClip.Core.Engine;
 
 /// <summary>
-/// Orchestrates probing, single-frame thumbnail seeking, chunked RIFE + tmix frame-blending,
-/// 240fps+ direct tmix shortcuts, Discord/Share bitrate caps, and instant lossless trimming.
+/// Orchestrates probing, fast-seek pipe thumbnail preview, segment-isolated chunked RIFE + tmix
+/// frame-blending, 240fps+ direct tmix shortcuts, multi-segment frame-accurate audio stitching,
+/// Discord/Share bitrate caps, and instant lossless trimming.
 /// </summary>
 public sealed class VideoPipelineEngine
 {
@@ -109,24 +110,30 @@ public sealed class VideoPipelineEngine
         settings = settings with { InputPath = safeInput };
 
         var stopwatch = Stopwatch.StartNew();
+        var plan = ChunkPlanner.Plan(probe, settings);
         var encoder = EncoderCommandBuilder.SelectEncoder(env.AvailableEncoders, settings.Codec, settings.QualityPreset);
         string outputPath = string.IsNullOrWhiteSpace(settings.OutputPath)
             ? EncoderCommandBuilder.BuildDefaultOutputPath(safeInput, settings, encoder)
             : Path.GetFullPath(settings.OutputPath);
 
-        // Mode 3A: Instant Copy Trim (Zero re-encode)
+        // Mode 3A: Instant Copy Trim (Single kept segment only — multi-cut requires re-encode for frame accuracy)
         if (settings.QualityPreset == QualityPreset.InstantCopy)
         {
+            if (!EncoderCommandBuilder.IsInstantCopyAllowed(plan.KeptSegments))
+            {
+                throw new InvalidOperationException(
+                    "MULTI-CUT REQUIRES RE-ENCODE FOR FRAME ACCURACY. Switch preset from INSTANT COPY to VISUALLY LOSSLESS CQ14.");
+            }
+
             _logger.Info($"Starting Instant Copy trim: {settings.InputPath} -> {outputPath}");
             progress?.Report(new RenderProgress(5, "INSTANT STREAM COPY", 0, 0, null));
 
             var copySpec = EncoderCommandBuilder.BuildInstantCopyTrimCommand(env.FfmpegPath, settings, outputPath);
             await RunFfmpegWithProgressAsync(
                 copySpec,
-                settings.TrimmedDuration,
+                plan.TotalDuration,
                 "INSTANT COPY",
-                chunkIdx: 0,
-                totalChunks: 0,
+                chunk: null,
                 basePercent: 0,
                 spanPercent: 100,
                 stopwatch,
@@ -134,17 +141,15 @@ public sealed class VideoPipelineEngine
                 cancellationToken).ConfigureAwait(false);
 
             stopwatch.Stop();
-            return BuildReceipt(probe, outputPath, "INSTANT COPY", "STREAM", stopwatch.Elapsed, false, false);
+            return BuildReceipt(probe, outputPath, "INSTANT COPY", "STREAM", stopwatch.Elapsed, false, false, plan.TotalDuration, plan.KeptSegments.Count);
         }
 
-        // Compute optional Discord/Share bitrate plan
+        // Compute optional Discord/Share bitrate plan using TotalKeptDuration across all kept segments
         double? capMb = BitrateCalculator.GetTargetSizeMbForPreset(settings.QualityPreset);
         BitratePlan? bitratePlan = capMb.HasValue
-            ? BitrateCalculator.Calculate(capMb.Value, settings.TrimmedDuration, probe.Height, probe.HasAudio)
+            ? BitrateCalculator.Calculate(capMb.Value, plan.TotalDuration, probe.Height, probe.HasAudio)
             : null;
 
-        // Plan chunks and check 240fps+ shortcut
-        var plan = ChunkPlanner.Plan(probe, settings);
         TmixFilterSpec? tmixSpec = settings.FluidityMode == FluidityMode.NoInterpolation
             ? null
             : WeightCurveGenerator.Generate(plan.BlendFactor, settings.WeightCurve, settings.BlurIntensity);
@@ -158,8 +163,8 @@ public sealed class VideoPipelineEngine
             _ => "COPY"
         };
 
-        // Direct single-pass FFmpeg path (NoInterpolation, DirectBlend, or >=240fps RIFE shortcut)
-        if (!plan.RequiresRife)
+        // Fast single-pass FFmpeg path (single kept segment + NoInterpolation, DirectBlend, or >=240fps shortcut)
+        if (!plan.RequiresRife && !plan.IsMultiSegment)
         {
             string stage = plan.SkipRifeShortcut
                 ? $"DIRECT TMIX ({probe.FrameRate:0}FPS) -> {encoder.DisplayBadge}"
@@ -186,10 +191,9 @@ public sealed class VideoPipelineEngine
 
             await RunFfmpegWithProgressAsync(
                 directSpec,
-                settings.TrimmedDuration,
+                plan.TotalDuration,
                 stage,
-                chunkIdx: 1,
-                totalChunks: 1,
+                chunk: plan.Segments[0],
                 basePercent: 0,
                 spanPercent: 100,
                 stopwatch,
@@ -204,10 +208,20 @@ public sealed class VideoPipelineEngine
                 encoder.DisplayBadge,
                 stopwatch.Elapsed,
                 plan.SkipRifeShortcut,
-                bitratePlan?.ShouldDownscaleTo720p == true);
+                bitratePlan?.ShouldDownscaleTo720p == true,
+                plan.TotalDuration,
+                plan.KeptSegments.Count);
         }
 
-        // Mode 1: Chunked RIFE + Weighted tmix Frame Blend -> 60/120fps
+        // Multi-segment non-RIFE path (DirectBlend, >=240fps shortcut, or NoInterpolation across N kept clips)
+        if (!plan.RequiresRife && plan.IsMultiSegment)
+        {
+            return await RenderMultiSegmentDirectAsync(
+                probe, settings, env, plan, tmixSpec, encoder, bitratePlan, profileBadge, outputPath, stopwatch, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // Mode 1: Segment-Isolated Chunked RIFE + Weighted tmix Frame Blend -> 60/120fps
         if (!env.IsRifeReady || string.IsNullOrWhiteSpace(env.RifePath) || string.IsNullOrWhiteSpace(env.RifeModelPath))
         {
             throw new InvalidOperationException(
@@ -227,7 +241,7 @@ public sealed class VideoPipelineEngine
         try
         {
             int totalChunks = plan.Segments.Count;
-            double perChunkSpan = 94.0 / totalChunks; // Reserve final 6% for concat & audio mux
+            double perChunkSpan = 94.0 / totalChunks; // Reserve final 6% for concat & audio stitch
 
             for (int i = 0; i < totalChunks; i++)
             {
@@ -236,7 +250,7 @@ public sealed class VideoPipelineEngine
                 var seg = plan.Segments[i];
                 double chunkBase = i * perChunkSpan;
 
-                string chunkWorkDir = Path.Combine(tempRoot, $"chunk_{seg.Index:000}");
+                string chunkWorkDir = Path.Combine(tempRoot, $"seg_{seg.SegmentIndex:00}_chunk_{seg.ChunkIndexInSegment:000}");
                 string rawFramesDir = Path.Combine(chunkWorkDir, "in");
                 string rifeFramesDir = Path.Combine(chunkWorkDir, "out");
                 Directory.CreateDirectory(rawFramesDir);
@@ -246,12 +260,11 @@ public sealed class VideoPipelineEngine
 
                 try
                 {
-                    // Step A: Extract source PNG frames for this 3-second chunk (+1 overlap frame on non-final chunks)
-                    progress?.Report(new RenderProgress(
+                    // Step A: Extract source PNG frames for this chunk (+1 overlap only on internal chunks of a segment)
+                    progress?.Report(MakeChunkProgress(
                         chunkBase,
                         $"EXTRACTING -> RIFE {plan.RifeMultiplier}X",
-                        seg.Index,
-                        totalChunks,
+                        seg,
                         ProgressParser.EstimateEta(chunkBase / 100.0, stopwatch.Elapsed)));
 
                     var extractSpec = EncoderCommandBuilder.BuildExtractChunkFramesCommand(
@@ -282,14 +295,13 @@ public sealed class VideoPipelineEngine
                         rifeFramesDir,
                         targetInterpolatedFrames);
 
-                    _logger.Info($"Chunk {seg.Index}/{totalChunks} RIFE: {rifeSpec.ToCommandLineString()}");
+                    _logger.Info($"Seg {seg.SegmentIndex}/{seg.TotalSegments} Chunk {seg.ChunkIndexInSegment}/{seg.ChunksInSegment} RIFE: {rifeSpec.ToCommandLineString()}");
 
                     await RunRifeWithDirectoryPollingAsync(
                         rifeSpec,
                         rifeFramesDir,
                         targetInterpolatedFrames,
-                        seg.Index,
-                        totalChunks,
+                        seg,
                         plan.RifeMultiplier,
                         encoder.DisplayBadge,
                         rifeStartPct,
@@ -298,7 +310,7 @@ public sealed class VideoPipelineEngine
                         progress,
                         cancellationToken).ConfigureAwait(false);
 
-                    // Wipe source PNGs immediately before FFmpeg encode to further reduce peak SSD usage
+                    // Wipe source PNGs immediately before FFmpeg encode to keep SSD usage low
                     TryDeleteDirectory(rawFramesDir);
 
                     // Step C: Blend via FFmpeg tmix + explicit frame decimation and encode video-only chunk capped to ExactOutputFrames
@@ -320,14 +332,13 @@ public sealed class VideoPipelineEngine
                         decimationFactor: plan.BlendFactor,
                         exactOutputFrames: seg.ExactOutputFrames);
 
-                    _logger.Info($"Chunk {seg.Index}/{totalChunks} Encode: {encodeSpec.ToCommandLineString()}");
+                    _logger.Info($"Seg {seg.SegmentIndex}/{seg.TotalSegments} Chunk {seg.ChunkIndexInSegment}/{seg.ChunksInSegment} Encode: {encodeSpec.ToCommandLineString()}");
 
                     await RunFfmpegWithProgressAsync(
                         encodeSpec,
                         seg.Duration,
                         $"RIFE {plan.RifeMultiplier}X -> TMIX -> {encoder.DisplayBadge}",
-                        seg.Index,
-                        totalChunks,
+                        seg,
                         chunkBase + perChunkSpan * 0.72,
                         perChunkSpan * 0.28,
                         stopwatch,
@@ -343,38 +354,12 @@ public sealed class VideoPipelineEngine
                 }
             }
 
-            // Step D: Concatenate chunks & mux synced trimmed original audio
-            progress?.Report(new RenderProgress(
-                95,
-                "MUXING AUDIO & FINALIZING",
-                totalChunks,
-                totalChunks,
-                ProgressParser.EstimateEta(0.95, stopwatch.Elapsed)));
+            // Step D: Concatenate chunks & stitch synced audio (single-segment or multi-segment -filter_complex)
+            await ConcatAndMuxFinalAsync(
+                tempRoot, renderedChunkPaths, probe, settings, env.FfmpegPath, plan, encoder, bitratePlan, outputPath, stopwatch, progress, cancellationToken)
+                .ConfigureAwait(false);
 
-            string concatListPath = Path.Combine(tempRoot, "concat.txt");
-            var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'");
-            await File.WriteAllLinesAsync(concatListPath, concatLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-
-            var muxSpec = EncoderCommandBuilder.BuildConcatAndMuxCommand(
-                env.FfmpegPath,
-                concatListPath,
-                settings.InputPath,
-                probe,
-                settings,
-                encoder,
-                bitratePlan,
-                outputPath);
-
-            _logger.Info($"Final mux command: {muxSpec.ToCommandLineString()}");
-            var muxRes = await ProcessRunner.RunBufferedAsync(muxSpec, cancellationToken).ConfigureAwait(false);
-            if (muxRes.ExitCode != 0)
-            {
-                throw new InvalidOperationException($"Final concat/mux failed: {muxRes.StdErr.Trim()}");
-            }
-
-            progress?.Report(new RenderProgress(100, "COMPLETE", totalChunks, totalChunks, TimeSpan.Zero));
             stopwatch.Stop();
-
             return BuildReceipt(
                 probe,
                 outputPath,
@@ -382,21 +367,165 @@ public sealed class VideoPipelineEngine
                 encoder.DisplayBadge,
                 stopwatch.Elapsed,
                 usedDirectShortcut: false,
-                downscaledTo720p: bitratePlan?.ShouldDownscaleTo720p == true);
+                downscaledTo720p: bitratePlan?.ShouldDownscaleTo720p == true,
+                keptDuration: plan.TotalDuration,
+                keptSegmentCount: plan.KeptSegments.Count);
         }
         finally
         {
-            // Always wipe entire temporary folder on completion, error, or cancellation
             TryDeleteDirectory(tempRoot);
         }
     }
+
+    private async Task<RenderReceipt> RenderMultiSegmentDirectAsync(
+        VideoProbeInfo probe,
+        RenderSettings settings,
+        ToolEnvironmentStatus env,
+        ChunkPlan plan,
+        TmixFilterSpec? tmixSpec,
+        EncoderSelection encoder,
+        BitratePlan? bitratePlan,
+        string profileBadge,
+        string outputPath,
+        Stopwatch stopwatch,
+        IProgress<RenderProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"velvetclip_multi_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        var renderedSegmentPaths = new List<string>();
+
+        string stage = plan.SkipRifeShortcut
+            ? $"DIRECT TMIX ({probe.FrameRate:0}FPS) -> {encoder.DisplayBadge}"
+            : tmixSpec is not null
+                ? $"TMIX -> {encoder.DisplayBadge}"
+                : $"TRIM -> {encoder.DisplayBadge}";
+
+        try
+        {
+            int total = plan.Segments.Count;
+            double perSegSpan = 92.0 / total;
+
+            for (int i = 0; i < total; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var seg = plan.Segments[i];
+                string segPath = Path.Combine(tempRoot, $"seg_{seg.Index:000}{encoder.ContainerExtension}");
+
+                var segSpec = EncoderCommandBuilder.BuildDirectVideoOnlySegmentCommand(
+                    env.FfmpegPath!,
+                    probe,
+                    seg,
+                    settings,
+                    tmixSpec,
+                    encoder,
+                    bitratePlan,
+                    segPath,
+                    decimationFactor: tmixSpec is not null ? plan.BlendFactor : null);
+
+                _logger.Info($"Multi-segment direct render [{seg.SegmentIndex}/{seg.TotalSegments}]: {segSpec.ToCommandLineString()}");
+
+                await RunFfmpegWithProgressAsync(
+                    segSpec,
+                    seg.Duration,
+                    stage,
+                    seg,
+                    basePercent: i * perSegSpan,
+                    spanPercent: perSegSpan,
+                    stopwatch,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+
+                renderedSegmentPaths.Add(segPath);
+            }
+
+            await ConcatAndMuxFinalAsync(
+                tempRoot, renderedSegmentPaths, probe, settings, env.FfmpegPath!, plan, encoder, bitratePlan, outputPath, stopwatch, progress, cancellationToken)
+                .ConfigureAwait(false);
+
+            stopwatch.Stop();
+            return BuildReceipt(
+                probe,
+                outputPath,
+                profileBadge,
+                encoder.DisplayBadge,
+                stopwatch.Elapsed,
+                usedDirectShortcut: plan.SkipRifeShortcut,
+                downscaledTo720p: bitratePlan?.ShouldDownscaleTo720p == true,
+                keptDuration: plan.TotalDuration,
+                keptSegmentCount: plan.KeptSegments.Count);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempRoot);
+        }
+    }
+
+    private async Task ConcatAndMuxFinalAsync(
+        string tempRoot,
+        List<string> renderedChunkPaths,
+        VideoProbeInfo probe,
+        RenderSettings settings,
+        string ffmpegPath,
+        ChunkPlan plan,
+        EncoderSelection encoder,
+        BitratePlan? bitratePlan,
+        string outputPath,
+        Stopwatch stopwatch,
+        IProgress<RenderProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var lastChunk = plan.Segments[^1];
+        progress?.Report(MakeChunkProgress(
+            95,
+            plan.IsMultiSegment ? "STITCHING MULTI-CUT AUDIO & FINALIZING" : "MUXING AUDIO & FINALIZING",
+            lastChunk,
+            ProgressParser.EstimateEta(0.95, stopwatch.Elapsed)));
+
+        string concatListPath = Path.Combine(tempRoot, "chunks.txt");
+        var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'");
+        await File.WriteAllLinesAsync(concatListPath, concatLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        var muxSpec = EncoderCommandBuilder.BuildConcatAndMuxCommand(
+            ffmpegPath,
+            concatListPath,
+            settings.InputPath,
+            probe,
+            settings,
+            encoder,
+            bitratePlan,
+            outputPath,
+            plan.KeptSegments);
+
+        _logger.Info($"Final concat & audio stitch command: {muxSpec.ToCommandLineString()}");
+        var muxRes = await ProcessRunner.RunBufferedAsync(muxSpec, cancellationToken).ConfigureAwait(false);
+        if (muxRes.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Final concat/mux failed: {muxRes.StdErr.Trim()}");
+        }
+
+        progress?.Report(MakeChunkProgress(100, "COMPLETE", lastChunk, TimeSpan.Zero));
+    }
+
+    private static RenderProgress MakeChunkProgress(double percent, string stageLabel, ChunkSegment? chunk, TimeSpan? eta) =>
+        chunk is null
+            ? new RenderProgress(percent, stageLabel, 0, 0, eta)
+            : new RenderProgress(
+                percent,
+                stageLabel,
+                chunk.Index,
+                chunk.TotalChunks,
+                eta,
+                CurrentSegment: chunk.SegmentIndex,
+                TotalSegments: chunk.TotalSegments,
+                ChunkInSegment: chunk.ChunkIndexInSegment,
+                ChunksInSegment: chunk.ChunksInSegment);
 
     private async Task RunRifeWithDirectoryPollingAsync(
         ProcessCommandSpec rifeSpec,
         string outputFramesDir,
         int targetFrameCount,
-        int chunkIdx,
-        int totalChunks,
+        ChunkSegment chunk,
         int multiplier,
         string encoderBadge,
         double basePercent,
@@ -419,11 +548,10 @@ public sealed class VideoPipelineEngine
                         : 0;
                     double frac = Math.Clamp(produced / (double)Math.Max(1, targetFrameCount), 0.0, 1.0);
                     double totalPct = basePercent + frac * spanPercent;
-                    progress?.Report(new RenderProgress(
+                    progress?.Report(MakeChunkProgress(
                         totalPct,
                         $"RIFE {multiplier}X -> TMIX -> {encoderBadge}",
-                        chunkIdx,
-                        totalChunks,
+                        chunk,
                         ProgressParser.EstimateEta(totalPct / 100.0, stopwatch.Elapsed)));
 
                     await Task.Delay(250, pollCts.Token).ConfigureAwait(false);
@@ -463,8 +591,7 @@ public sealed class VideoPipelineEngine
         ProcessCommandSpec spec,
         TimeSpan expectedDuration,
         string stageLabel,
-        int chunkIdx,
-        int totalChunks,
+        ChunkSegment? chunk,
         double basePercent,
         double spanPercent,
         Stopwatch stopwatch,
@@ -481,11 +608,10 @@ public sealed class VideoPipelineEngine
             {
                 double frac = Math.Clamp(outTime.Value.TotalSeconds / expectedSec, 0.0, 1.0);
                 double totalPct = basePercent + frac * spanPercent;
-                progress?.Report(new RenderProgress(
+                progress?.Report(MakeChunkProgress(
                     totalPct,
                     stageLabel,
-                    chunkIdx,
-                    totalChunks,
+                    chunk,
                     ProgressParser.EstimateEta(totalPct / 100.0, stopwatch.Elapsed)));
             }
         }
@@ -513,7 +639,9 @@ public sealed class VideoPipelineEngine
         string encoderBadge,
         TimeSpan elapsed,
         bool usedDirectShortcut,
-        bool downscaledTo720p)
+        bool downscaledTo720p,
+        TimeSpan keptDuration,
+        int keptSegmentCount)
     {
         long outputSize = File.Exists(outputPath) ? new FileInfo(outputPath).Length : 0;
         return new RenderReceipt(
@@ -524,7 +652,9 @@ public sealed class VideoPipelineEngine
             EncoderBadge: encoderBadge,
             Elapsed: elapsed,
             UsedDirectShortcut: usedDirectShortcut,
-            DownscaledTo720p: downscaledTo720p);
+            DownscaledTo720p: downscaledTo720p,
+            KeptDuration: keptDuration,
+            KeptSegmentCount: keptSegmentCount);
     }
 
     private static void TryDeleteDirectory(string path)

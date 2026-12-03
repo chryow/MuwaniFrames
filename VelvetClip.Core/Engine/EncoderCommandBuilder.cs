@@ -234,9 +234,62 @@ public static class EncoderCommandBuilder
         return new ProcessCommandSpec(ffmpegPath, args);
     }
 
+    public static bool IsInstantCopyAllowed(IReadOnlyList<TimeRange> keptSegments) =>
+        keptSegments.Count <= 1;
+
+    /// <summary>
+    /// Builds a frame-accurate FFmpeg -filter_complex audio graph for multi-segment cuts.
+    /// Applies 0.010s (10ms) micro-fades only on internal cut boundaries (skipped if segment duration &lt; 0.05s)
+    /// and joins segments with concat=n=K:v=0:a=1 (never acrossfade) so A/V sync never drifts.
+    /// </summary>
+    public static string BuildMultiSegmentAudioFilterGraph(IReadOnlyList<TimeRange> keptSegments)
+    {
+        if (keptSegments is null || keptSegments.Count == 0)
+        {
+            throw new ArgumentException("At least one kept segment is required for audio stitching.", nameof(keptSegments));
+        }
+
+        const double MicroFadeSeconds = 0.010;
+        const double MinFadeSegmentSeconds = 0.050;
+
+        var chains = new List<string>(keptSegments.Count + 1);
+        var concatInputs = new List<string>(keptSegments.Count);
+
+        for (int i = 0; i < keptSegments.Count; i++)
+        {
+            var seg = keptSegments[i];
+            double s = Math.Max(0, seg.StartSeconds);
+            double e = Math.Max(s, seg.EndSeconds);
+            double dur = e - s;
+
+            var fadeClauses = new List<string>();
+            if (dur >= MinFadeSegmentSeconds)
+            {
+                if (i > 0)
+                {
+                    fadeClauses.Add(",afade=t=in:st=0:d=0.010");
+                }
+
+                if (i < keptSegments.Count - 1)
+                {
+                    double fadeOutStart = Math.Max(0, dur - MicroFadeSeconds);
+                    fadeClauses.Add($",afade=t=out:st={FormatSeconds(fadeOutStart)}:d=0.010");
+                }
+            }
+
+            string fades = string.Concat(fadeClauses);
+            chains.Add($"[1:a]atrim=start={FormatSeconds(s)}:end={FormatSeconds(e)},asetpts=PTS-STARTPTS{fades}[a{i}]");
+            concatInputs.Add($"[a{i}]");
+        }
+
+        chains.Add($"{string.Concat(concatInputs)}concat=n={keptSegments.Count}:v=0:a=1[aout]");
+        return string.Join(";", chains);
+    }
+
     /// <summary>
     /// Concatenates rendered video-only chunks via FFmpeg concat demuxer and muxes original audio
-    /// in a single final pass trimmed cleanly to [trimIn, trimOut].
+    /// in a single final pass (single-segment trim or multi-segment -filter_complex stitcher with 10ms micro-fades).
+    /// Skips audio cleanly when probe.HasAudio is false.
     /// </summary>
     public static ProcessCommandSpec BuildConcatAndMuxCommand(
         string ffmpegPath,
@@ -246,8 +299,13 @@ public static class EncoderCommandBuilder
         RenderSettings settings,
         EncoderSelection encoder,
         BitratePlan? bitratePlan,
-        string finalOutputPath)
+        string finalOutputPath,
+        IReadOnlyList<TimeRange>? keptSegments = null)
     {
+        var effectiveSegments = keptSegments is { Count: > 0 }
+            ? keptSegments
+            : settings.GetEffectiveKeptSegments(probe.Duration);
+
         var args = new List<string>
         {
             "-hide_banner",
@@ -258,38 +316,48 @@ public static class EncoderCommandBuilder
             "-i", concatListPath
         };
 
-        TimeSpan trimEnd = settings.TrimEnd > settings.TrimStart ? settings.TrimEnd : probe.Duration;
-
-        if (probe.HasAudio)
+        if (!probe.HasAudio)
         {
+            args.AddRange(new[] { "-map", "0:v:0", "-c:v", "copy", "-an" });
+        }
+        else if (effectiveSegments.Count == 1)
+        {
+            var single = effectiveSegments[0];
             args.Add("-ss");
-            args.Add(FormatSeconds(settings.TrimStart.TotalSeconds));
+            args.Add(FormatSeconds(single.StartSeconds));
             args.Add("-to");
-            args.Add(FormatSeconds(trimEnd.TotalSeconds));
+            args.Add(FormatSeconds(single.EndSeconds));
             args.Add("-i");
             args.Add(originalInputPath);
             args.Add("-map");
             args.Add("0:v:0");
             args.Add("-map");
             args.Add("1:a?");
-        }
-        else
-        {
-            args.Add("-map");
-            args.Add("0:v:0");
-        }
-
-        args.Add("-c:v");
-        args.Add("copy");
-
-        if (probe.HasAudio)
-        {
+            args.Add("-c:v");
+            args.Add("copy");
             AppendAudioArgs(args, probe, encoder.ContainerExtension, bitratePlan);
             args.Add("-shortest");
         }
         else
         {
-            args.Add("-an");
+            string audioGraph = BuildMultiSegmentAudioFilterGraph(effectiveSegments);
+            int audioKbps = bitratePlan?.AudioBitrateKbps ?? 320;
+
+            args.Add("-i");
+            args.Add(originalInputPath);
+            args.Add("-filter_complex");
+            args.Add(audioGraph);
+            args.Add("-map");
+            args.Add("0:v:0");
+            args.Add("-map");
+            args.Add("[aout]");
+            args.Add("-c:v");
+            args.Add("copy");
+            args.Add("-c:a");
+            args.Add("aac");
+            args.Add("-b:a");
+            args.Add($"{audioKbps}k");
+            args.Add("-shortest");
         }
 
         if (encoder.ContainerExtension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
@@ -299,6 +367,70 @@ public static class EncoderCommandBuilder
         }
 
         args.Add(finalOutputPath);
+        return new ProcessCommandSpec(ffmpegPath, args);
+    }
+
+    /// <summary>
+    /// Renders a single kept segment to a video-only (-an) intermediate file for multi-segment
+    /// DirectBlend, 240fps+ shortcut, or NoInterpolation pipelines before concat + audio stitch.
+    /// </summary>
+    public static ProcessCommandSpec BuildDirectVideoOnlySegmentCommand(
+        string ffmpegPath,
+        VideoProbeInfo probe,
+        ChunkSegment segment,
+        RenderSettings settings,
+        TmixFilterSpec? tmixSpec,
+        EncoderSelection encoder,
+        BitratePlan? bitratePlan,
+        string outputSegmentPath,
+        int? decimationFactor = null)
+    {
+        int effectiveOutputFps = bitratePlan?.EnforcedFps ?? settings.OutputFps;
+        int? factor = tmixSpec is not null
+            ? (decimationFactor ?? Math.Max(1, (int)Math.Round(probe.FrameRate / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero)))
+            : null;
+        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height);
+
+        var args = new List<string>
+        {
+            "-hide_banner",
+            "-loglevel", "error",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-y",
+            "-ss", FormatSeconds(segment.Start.TotalSeconds),
+            "-t", FormatSeconds(segment.Duration.TotalSeconds),
+            "-i", settings.InputPath,
+            "-an",
+            "-map", "0:v:0"
+        };
+
+        if (!string.IsNullOrEmpty(vf))
+        {
+            args.Add("-vf");
+            args.Add(vf);
+        }
+
+        args.Add("-fps_mode");
+        args.Add("cfr");
+        args.Add("-r");
+        args.Add(effectiveOutputFps.ToString(CultureInfo.InvariantCulture));
+
+        if (segment.ExactOutputFrames > 0)
+        {
+            args.Add("-frames:v");
+            args.Add(segment.ExactOutputFrames.ToString(CultureInfo.InvariantCulture));
+        }
+
+        AppendVideoEncoderArgs(args, encoder, settings.QualityPreset, bitratePlan, includeFaststart: false);
+
+        if (encoder.ContainerExtension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Add("-video_track_timescale");
+            args.Add("90000");
+        }
+
+        args.Add(outputSegmentPath);
         return new ProcessCommandSpec(ffmpegPath, args);
     }
 
@@ -323,6 +455,8 @@ public static class EncoderCommandBuilder
             : null;
         string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height);
 
+        var single = settings.GetEffectiveKeptSegments(probe.Duration)[0];
+
         var args = new List<string>
         {
             "-hide_banner",
@@ -330,8 +464,8 @@ public static class EncoderCommandBuilder
             "-progress", "pipe:1",
             "-nostats",
             "-y",
-            "-ss", FormatSeconds(settings.TrimStart.TotalSeconds),
-            "-t", FormatSeconds(settings.TrimmedDuration.TotalSeconds),
+            "-ss", FormatSeconds(single.StartSeconds),
+            "-t", FormatSeconds(single.DurationSeconds),
             "-i", settings.InputPath,
             "-map", "0:v:0"
         };
@@ -374,13 +508,17 @@ public static class EncoderCommandBuilder
     }
 
     /// <summary>
-    /// Builds an instant zero-reencode stream-copy trim command (-c copy).
+    /// Builds an instant zero-reencode stream-copy trim command (-c copy) for a single kept segment.
     /// </summary>
     public static ProcessCommandSpec BuildInstantCopyTrimCommand(
         string ffmpegPath,
         RenderSettings settings,
         string outputPath)
     {
+        var single = settings.KeptSegments is { Count: > 0 }
+            ? settings.KeptSegments[0]
+            : new TimeRange(settings.TrimStart, settings.TrimEnd);
+
         var args = new List<string>
         {
             "-hide_banner",
@@ -388,8 +526,8 @@ public static class EncoderCommandBuilder
             "-progress", "pipe:1",
             "-nostats",
             "-y",
-            "-ss", FormatSeconds(settings.TrimStart.TotalSeconds),
-            "-to", FormatSeconds(settings.TrimEnd.TotalSeconds),
+            "-ss", FormatSeconds(single.StartSeconds),
+            "-to", FormatSeconds(single.EndSeconds),
             "-i", settings.InputPath,
             "-map", "0:v:0",
             "-map", "0:a?",

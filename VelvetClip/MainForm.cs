@@ -10,18 +10,19 @@ public sealed class MainForm : Form
 {
     private readonly AppLogger _logger;
     private readonly VideoPipelineEngine _engine;
+    private readonly TimelineEditorState _timelineState = new();
 
     private ToolEnvironmentStatus? _env;
     private VideoProbeInfo? _probe;
     private string? _lastOutputPath;
     private Image? _previewImage;
+    private bool _multiCutCopyNoticeActive;
 
     private CancellationTokenSource? _renderCts;
     private CancellationTokenSource? _setupCts;
     private CancellationTokenSource? _thumbCts;
     private readonly System.Windows.Forms.Timer _thumbDebounceTimer;
     private TimeSpan _pendingThumbPosition;
-    private bool _updatingTrimText;
 
     // Header & Setup Strip
     private readonly Panel _mastheadPanel;
@@ -32,17 +33,21 @@ public sealed class MainForm : Form
     private readonly InkButton _autoSetupBtn;
     private readonly InkButton _recheckBtn;
 
-    // Drop Zone + Preview + Timeline
+    // Drop Zone + Preview + DaVinci Razor Timeline + Editor Toolbar
     private readonly Panel _previewBox;
     private readonly Label _clipTitleLabel;
     private readonly Label _clipMetaLabel;
     private readonly Label _pipelineNoticeLabel;
     private readonly InkButton _loadClipBtn;
-    private readonly TextBox _inTimeBox;
-    private readonly TextBox _outTimeBox;
-    private readonly InkButton _resetTrimBtn;
-    private readonly Label _trimDurationLabel;
-    private readonly InkTimelineBar _timelineBar;
+    private readonly InkRazorTimeline _razorTimeline;
+    private readonly Label _playheadBadgeLabel;
+    private readonly InkButton _splitBtn;
+    private readonly InkButton _toggleCutBtn;
+    private readonly InkButton _nudgeBackBtn;
+    private readonly InkButton _nudgeFwdBtn;
+    private readonly InkButton _undoBtn;
+    private readonly InkButton _resetCutsBtn;
+    private readonly Label _keptLedgerLabel;
 
     // Left Column: Fluidity Engine
     private readonly InkOptionGroup _fluidityModeGroup;
@@ -77,15 +82,16 @@ public sealed class MainForm : Form
             await LoadThumbnailFrameAsync(_pendingThumbPosition);
         };
 
-        Text = "VelvetClip — Editorial GPU Frame-Blend & Master Utility";
-        ClientSize = new Size(760, 624);
-        MinimumSize = new Size(776, 662);
+        Text = "VelvetClip — Editorial GPU Frame-Blend & Multi-Cut Master Utility";
+        ClientSize = new Size(760, 646);
+        MinimumSize = new Size(776, 684);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Paper;
         ForeColor = Theme.Ink;
         Font = Theme.MonoRegular;
         DoubleBuffered = true;
         AllowDrop = true;
+        KeyPreview = true;
 
         DragEnter += OnFormDragEnter;
         DragDrop += OnFormDragDrop;
@@ -228,10 +234,10 @@ public sealed class MainForm : Form
         var workspace = CreateBufferedPanel(Theme.Paper);
         workspace.Dock = DockStyle.Fill;
 
-        // --- SECTION A: DROP ZONE + LIVE FRAME PREVIEW & TRIM BAR ---
+        // --- SECTION A: DROP ZONE + LIVE FRAME PREVIEW + DAVINCI RAZOR TIMELINE ---
         var clipSection = CreateBufferedPanel(Theme.Paper);
         clipSection.Location = new Point(16, 10);
-        clipSection.Size = new Size(728, 140);
+        clipSection.Size = new Size(728, 162);
         clipSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         clipSection.Paint += (_, e) =>
         {
@@ -272,114 +278,141 @@ public sealed class MainForm : Form
             Font = Theme.MonoRegular,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(162, 22),
+            Location = new Point(162, 23),
             Size = new Size(464, 18),
             AutoEllipsis = true
         };
 
         _pipelineNoticeLabel = new Label
         {
-            Text = "3S CHUNKED SCRATCH PIPELINE · ZERO CMD WINDOWS",
+            Text = "SEGMENT-ISOLATED RIFE + TMIX · ZERO CROSS-CUT MORPHS",
             Font = Theme.MonoSmall,
-            ForeColor = Theme.Stamp,
+            ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(162, 41),
+            Location = new Point(162, 44),
             Size = new Size(566, 16),
             AutoEllipsis = true
         };
 
-        var inLbl = new Label
+        var shortcutHintLabel = new Label
         {
-            Text = "IN",
-            Font = Theme.MonoBold,
-            ForeColor = Theme.Graphite,
-            BackColor = Theme.Paper,
-            AutoSize = true,
-            Location = new Point(162, 64)
-        };
-        _inTimeBox = CreateTimecodeBox(new Point(186, 61));
-        _inTimeBox.Leave += (_, _) => CommitTimecodeInputs(scrubIn: true);
-        _inTimeBox.KeyDown += (s, e) =>
-        {
-            if (e.KeyCode == Keys.Enter)
-            {
-                e.SuppressKeyPress = true;
-                CommitTimecodeInputs(scrubIn: true);
-            }
-        };
-
-        var outLbl = new Label
-        {
-            Text = "OUT",
-            Font = Theme.MonoBold,
-            ForeColor = Theme.Graphite,
-            BackColor = Theme.Paper,
-            AutoSize = true,
-            Location = new Point(284, 64)
-        };
-        _outTimeBox = CreateTimecodeBox(new Point(316, 61));
-        _outTimeBox.Leave += (_, _) => CommitTimecodeInputs(scrubIn: false);
-        _outTimeBox.KeyDown += (s, e) =>
-        {
-            if (e.KeyCode == Keys.Enter)
-            {
-                e.SuppressKeyPress = true;
-                CommitTimecodeInputs(scrubIn: false);
-            }
-        };
-
-        _resetTrimBtn = new InkButton
-        {
-            Text = "FULL",
+            Text = "KEYS: [B/S] SPLIT  [DEL] CUT/KEEP  [◄/►] ±1F  [SHIFT+◄/►] ±0.5S  [CTRL+Z] UNDO",
             Font = Theme.MonoSmall,
-            Size = new Size(52, 21),
-            Location = new Point(414, 61),
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Paper,
+            Location = new Point(162, 64),
+            Size = new Size(566, 16),
+            AutoEllipsis = true
+        };
+
+        _razorTimeline = new InkRazorTimeline
+        {
+            State = _timelineState,
+            Location = new Point(0, 86),
+            Size = new Size(728, 44),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        _razorTimeline.StateChanged += (_, _) => OnTimelineStateChanged();
+        _razorTimeline.ScrubPreviewRequested += (_, pos) => RequestDebouncedThumbnail(pos);
+
+        // Compact Editorial E-Ink Razor Toolbar directly beneath the timeline
+        int tbY = 133;
+        _playheadBadgeLabel = new Label
+        {
+            Text = "PLAYHEAD 00:00.00",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Surface,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Location = new Point(0, tbY),
+            Size = new Size(128, 22)
+        };
+
+        _splitBtn = new InkButton
+        {
+            Text = "SPLIT (B)",
+            Font = Theme.MonoSmall,
+            Location = new Point(132, tbY),
+            Size = new Size(72, 22),
+            Variant = InkButtonVariant.Primary
+        };
+        _splitBtn.Click += (_, _) => PerformBladeSplit();
+
+        _toggleCutBtn = new InkButton
+        {
+            Text = "CUT/KEEP (DEL)",
+            Font = Theme.MonoSmall,
+            Location = new Point(208, tbY),
+            Size = new Size(106, 22),
             Variant = InkButtonVariant.Secondary
         };
+        _toggleCutBtn.Click += (_, _) => PerformToggleCut();
 
-        _trimDurationLabel = new Label
+        _nudgeBackBtn = new InkButton
         {
-            Text = "SEL 00:00.000",
-            Font = Theme.MonoBold,
+            Text = "◄ -1F",
+            Font = Theme.MonoSmall,
+            Location = new Point(318, tbY),
+            Size = new Size(50, 22),
+            Variant = InkButtonVariant.Secondary
+        };
+        _nudgeBackBtn.Click += (_, _) => PerformFrameNudge(-1);
+
+        _nudgeFwdBtn = new InkButton
+        {
+            Text = "+1F ►",
+            Font = Theme.MonoSmall,
+            Location = new Point(372, tbY),
+            Size = new Size(50, 22),
+            Variant = InkButtonVariant.Secondary
+        };
+        _nudgeFwdBtn.Click += (_, _) => PerformFrameNudge(1);
+
+        _undoBtn = new InkButton
+        {
+            Text = "UNDO",
+            Font = Theme.MonoSmall,
+            Location = new Point(426, tbY),
+            Size = new Size(48, 22),
+            Variant = InkButtonVariant.Secondary
+        };
+        _undoBtn.Click += (_, _) => PerformUndo();
+
+        _resetCutsBtn = new InkButton
+        {
+            Text = "RESET",
+            Font = Theme.MonoSmall,
+            Location = new Point(478, tbY),
+            Size = new Size(50, 22),
+            Variant = InkButtonVariant.Secondary
+        };
+        _resetCutsBtn.Click += (_, _) => PerformResetCuts();
+
+        _keptLedgerLabel = new Label
+        {
+            Text = "KEPT 00:00.0 / 00:00.0 · 0 CLIPS",
+            Font = Theme.MonoSmall,
             ForeColor = Theme.Ink,
             BackColor = Theme.Paper,
             TextAlign = ContentAlignment.MiddleRight,
-            Location = new Point(540, 62),
-            Size = new Size(188, 19),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right
-        };
-
-        _timelineBar = new InkTimelineBar
-        {
-            Location = new Point(0, 92),
-            Size = new Size(728, 38),
-            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-        };
-        _timelineBar.TrimChanged += (_, _) =>
-        {
-            SyncTrimInputsFromBar();
-            UpdateDynamicEstimates();
-        };
-        _timelineBar.ScrubPreviewRequested += (_, pos) => RequestDebouncedThumbnail(pos);
-        _resetTrimBtn.Click += (_, _) =>
-        {
-            if (_probe is not null)
-            {
-                _timelineBar.SetTrimRange(TimeSpan.Zero, _probe.Duration, raiseEvents: true);
-                RequestDebouncedThumbnail(TimeSpan.Zero);
-            }
+            Location = new Point(532, tbY + 1),
+            Size = new Size(196, 20),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            AutoEllipsis = true
         };
 
         clipSection.Controls.AddRange(new Control[]
         {
-            _previewBox, _clipTitleLabel, _loadClipBtn, _clipMetaLabel, _pipelineNoticeLabel,
-            inLbl, _inTimeBox, outLbl, _outTimeBox, _resetTrimBtn, _trimDurationLabel, _timelineBar
+            _previewBox, _clipTitleLabel, _loadClipBtn, _clipMetaLabel, _pipelineNoticeLabel, shortcutHintLabel,
+            _razorTimeline, _playheadBadgeLabel, _splitBtn, _toggleCutBtn, _nudgeBackBtn, _nudgeFwdBtn,
+            _undoBtn, _resetCutsBtn, _keptLedgerLabel
         });
 
         // --- SECTION B: 2-COLUMN CONTROLS GRID (1px #D4D0C8 center divider) ---
         var controlsGrid = CreateBufferedPanel(Theme.Paper);
-        controlsGrid.Location = new Point(16, 158);
-        controlsGrid.Size = new Size(728, 250);
+        controlsGrid.Location = new Point(16, 178);
+        controlsGrid.Size = new Size(728, 248);
         controlsGrid.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         controlsGrid.Paint += (_, e) =>
         {
@@ -484,6 +517,7 @@ public sealed class MainForm : Form
             "INSTANT COPY");
         _qualityPresetGroup.SelectedIndexChanged += (_, _) =>
         {
+            EnforceMultiCutInstantCopyGuardrail();
             UpdateControlAvailability();
             UpdateDynamicEstimates();
         };
@@ -525,7 +559,7 @@ public sealed class MainForm : Form
 
         // --- SECTION C: RENDER PROGRESS & OUTPUT RECEIPT LEDGER ---
         var renderSection = CreateBufferedPanel(Theme.Paper);
-        renderSection.Location = new Point(16, 418);
+        renderSection.Location = new Point(16, 434);
         renderSection.Size = new Size(728, 86);
         renderSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
@@ -604,6 +638,7 @@ public sealed class MainForm : Form
         Controls.Add(_mastheadPanel);
         Controls.Add(footerPanel);
 
+        UpdateTimelineToolbarUI();
         UpdateControlAvailability();
         UpdateDynamicEstimates();
 
@@ -611,11 +646,174 @@ public sealed class MainForm : Form
         FormClosing += (_, _) => CleanupOnClose();
     }
 
-    private static Panel CreateBufferedPanel(Color backColor)
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        var p = new DoubleBufferedPanel { BackColor = backColor };
-        return p;
+        if (ActiveControl is TextBoxBase || _renderCts is not null || !_timelineState.HasClip)
+        {
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        switch (keyData)
+        {
+            case Keys.B:
+            case Keys.S:
+                PerformBladeSplit();
+                return true;
+
+            case Keys.Delete:
+            case Keys.Back:
+                PerformToggleCut();
+                return true;
+
+            case Keys.Left:
+                PerformFrameNudge(-1);
+                return true;
+
+            case Keys.Right:
+                PerformFrameNudge(1);
+                return true;
+
+            case Keys.Shift | Keys.Left:
+                PerformSecondsNudge(-0.5);
+                return true;
+
+            case Keys.Shift | Keys.Right:
+                PerformSecondsNudge(0.5);
+                return true;
+
+            case Keys.Control | Keys.Z:
+                PerformUndo();
+                return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
     }
+
+    private void PerformBladeSplit()
+    {
+        if (!_timelineState.HasClip)
+        {
+            return;
+        }
+
+        if (_timelineState.SplitAtPlayhead())
+        {
+            _razorTimeline.Invalidate();
+            OnTimelineStateChanged();
+        }
+    }
+
+    private void PerformToggleCut()
+    {
+        if (!_timelineState.HasClip)
+        {
+            return;
+        }
+
+        if (_timelineState.DeleteSelectedSegment())
+        {
+            _razorTimeline.Invalidate();
+            OnTimelineStateChanged();
+        }
+    }
+
+    private void PerformFrameNudge(int frameDelta)
+    {
+        if (!_timelineState.HasClip)
+        {
+            return;
+        }
+
+        double fps = _probe is not null && _probe.FrameRate > 1.0 ? _probe.FrameRate : 60.0;
+        PerformSecondsNudge(frameDelta / fps);
+    }
+
+    private void PerformSecondsNudge(double deltaSeconds)
+    {
+        if (!_timelineState.HasClip)
+        {
+            return;
+        }
+
+        _timelineState.NudgePlayhead(deltaSeconds);
+        _razorTimeline.Invalidate();
+        UpdateTimelineToolbarUI();
+        RequestDebouncedThumbnail(TimeSpan.FromSeconds(_timelineState.PlayheadSeconds));
+    }
+
+    private void PerformUndo()
+    {
+        if (_timelineState.Undo())
+        {
+            _razorTimeline.Invalidate();
+            OnTimelineStateChanged();
+            RequestDebouncedThumbnail(TimeSpan.FromSeconds(_timelineState.PlayheadSeconds));
+        }
+    }
+
+    private void PerformResetCuts()
+    {
+        if (!_timelineState.HasClip)
+        {
+            return;
+        }
+
+        _timelineState.ResetCuts();
+        _razorTimeline.Invalidate();
+        OnTimelineStateChanged();
+    }
+
+    private void OnTimelineStateChanged()
+    {
+        EnforceMultiCutInstantCopyGuardrail();
+        UpdateTimelineToolbarUI();
+        UpdateControlAvailability();
+        UpdateDynamicEstimates();
+    }
+
+    private void EnforceMultiCutInstantCopyGuardrail()
+    {
+        bool isMultiCut = _timelineState.HasClip && _timelineState.KeptSegmentCount > 1;
+        if (isMultiCut && SelectedQualityPreset == QualityPreset.InstantCopy)
+        {
+            _multiCutCopyNoticeActive = true;
+            _qualityPresetGroup.SelectedIndex = 0; // Auto-select VISUALLY LOSSLESS CQ14
+        }
+        else if (!isMultiCut)
+        {
+            _multiCutCopyNoticeActive = false;
+        }
+    }
+
+    private void UpdateTimelineToolbarUI()
+    {
+        bool hasClip = _timelineState.HasClip && _renderCts is null;
+        _splitBtn.Enabled = hasClip;
+        _toggleCutBtn.Enabled = hasClip && _timelineState.Segments.Count > 1;
+        _nudgeBackBtn.Enabled = hasClip;
+        _nudgeFwdBtn.Enabled = hasClip;
+        _undoBtn.Enabled = hasClip && _timelineState.CanUndo;
+        _resetCutsBtn.Enabled = hasClip && (_timelineState.Segments.Count > 1 || _timelineState.Segments.Any(s => !s.IsKept));
+
+        _playheadBadgeLabel.Text = $"PLAYHEAD {VideoProbeInfo.FormatTimecodeCenti(TimeSpan.FromSeconds(_timelineState.PlayheadSeconds))}";
+
+        if (_timelineState.HasClip)
+        {
+            string keptStr = VideoProbeInfo.FormatTimecodeShort(_timelineState.TotalKeptDuration);
+            string totalStr = VideoProbeInfo.FormatTimecodeShort(TimeSpan.FromSeconds(_timelineState.ClipDurationSeconds));
+            int count = _timelineState.KeptSegmentCount;
+            string clipWord = count == 1 ? "CLIP" : "CLIPS";
+            _keptLedgerLabel.Text = $"KEPT {keptStr} / {totalStr} · {count} {clipWord}";
+            _keptLedgerLabel.ForeColor = count > 1 ? Theme.Stamp : Theme.Ink;
+        }
+        else
+        {
+            _keptLedgerLabel.Text = "KEPT 00:00.0 / 00:00.0 · 0 CLIPS";
+            _keptLedgerLabel.ForeColor = Theme.Graphite;
+        }
+    }
+
+    private static Panel CreateBufferedPanel(Color backColor) => new DoubleBufferedPanel { BackColor = backColor };
 
     private static Label CreateCaption(string text, int x, int y) => new()
     {
@@ -627,31 +825,17 @@ public sealed class MainForm : Form
         Location = new Point(x, y)
     };
 
-    private static TextBox CreateTimecodeBox(Point location) => new()
-    {
-        Text = "00:00.000",
-        Font = Theme.MonoRegular,
-        ForeColor = Theme.Ink,
-        BackColor = Theme.Surface,
-        BorderStyle = BorderStyle.FixedSingle,
-        Location = location,
-        Size = new Size(88, 21),
-        TextAlign = HorizontalAlignment.Center
-    };
-
     private void OnPaintHardwareBadge(object? sender, PaintEventArgs e)
     {
         var g = e.Graphics;
         g.Clear(Theme.Surface);
 
         string text = _env?.FormatHardwareBadge() ?? "[ ● SCANNING GPU & TOOLS... ]";
-        bool ready = _env is not null && _env.IsFfmpegReady && _env.IsRifeReady;
+        bool ready = _env is not null && _env.IsFfmpegReady && _env.IsRifeArbitraryFpsReady;
 
-        // Draw crisp vermilion or graphite bullet + monospace text right-aligned
         var rect = _hardwareBadgePanel.ClientRectangle;
         Theme.DrawSharpBorder(g, rect, ready ? Theme.Ink : Theme.Stamp);
 
-        // Split on ● to tint the live status dot in stamp accent #B84A39
         int dotIdx = text.IndexOf('●');
         if (dotIdx >= 0)
         {
@@ -684,7 +868,6 @@ public sealed class MainForm : Form
 
         if (_previewImage is not null)
         {
-            // Letterboxed sharp fit inside 150x84 frame
             double imgRatio = _previewImage.Width / (double)Math.Max(1, _previewImage.Height);
             double boxRatio = _previewBox.Width / (double)Math.Max(1, _previewBox.Height);
             int drawW, drawH;
@@ -732,7 +915,6 @@ public sealed class MainForm : Form
             _setupStatusLabel.Text = $"FFMPEG {ffmpegState}  ·  RIFE {rifeState}";
             _setupStatusLabel.ForeColor = (_env.IsFfmpegReady && _env.IsRifeArbitraryFpsReady) ? Theme.Ink : Theme.Stamp;
 
-            // Show guided setup strip automatically when any binary is missing or RIFE model is legacy 2x-only
             bool needsSetup = !_env.IsFfmpegReady || !_env.IsRifeArbitraryFpsReady;
             _setupStripPanel.Visible = needsSetup;
             _autoSetupBtn.Enabled = !_env.IsFfmpegReady || !_env.IsRifeReady;
@@ -892,12 +1074,14 @@ public sealed class MainForm : Form
             _clipTitleLabel.Text = Path.GetFileName(_probe.FilePath).ToUpperInvariant();
             _clipMetaLabel.Text = _probe.FormatMetadataStrip();
 
-            _timelineBar.SetClipDuration(_probe.Duration);
-            SyncTrimInputsFromBar();
+            _multiCutCopyNoticeActive = false;
+            _timelineState.LoadClip(_probe.Duration.TotalSeconds);
+            _razorTimeline.Invalidate();
+            UpdateTimelineToolbarUI();
             UpdateDynamicEstimates();
             RequestDebouncedThumbnail(TimeSpan.Zero);
 
-            _progressBar.ResetIdle("CLIP LOADED — READY TO RENDER");
+            _progressBar.ResetIdle("CLIP LOADED — SCRUB & PRESS B TO SPLIT");
             _logger.Info($"Loaded clip: {_probe.FilePath} ({_probe.FormatMetadataStrip()})");
         }
         catch (Exception ex)
@@ -908,45 +1092,9 @@ public sealed class MainForm : Form
         }
     }
 
-    private void SyncTrimInputsFromBar()
-    {
-        _updatingTrimText = true;
-        try
-        {
-            _inTimeBox.Text = VideoProbeInfo.FormatTimecodePrecise(_timelineBar.TrimIn);
-            _outTimeBox.Text = VideoProbeInfo.FormatTimecodePrecise(_timelineBar.TrimOut);
-            var trimmed = _timelineBar.TrimOut - _timelineBar.TrimIn;
-            _trimDurationLabel.Text = $"SEL {VideoProbeInfo.FormatTimecodePrecise(trimmed)}";
-        }
-        finally
-        {
-            _updatingTrimText = false;
-        }
-    }
-
-    private void CommitTimecodeInputs(bool scrubIn)
-    {
-        if (_updatingTrimText || _probe is null)
-        {
-            return;
-        }
-
-        if (ProgressParser.TryParseTimecodeInput(_inTimeBox.Text, out var parsedIn) &&
-            ProgressParser.TryParseTimecodeInput(_outTimeBox.Text, out var parsedOut))
-        {
-            _timelineBar.SetTrimRange(parsedIn, parsedOut, raiseEvents: true);
-            RequestDebouncedThumbnail(scrubIn ? _timelineBar.TrimIn : _timelineBar.TrimOut);
-        }
-        else
-        {
-            SyncTrimInputsFromBar();
-        }
-    }
-
     private void RequestDebouncedThumbnail(TimeSpan position)
     {
         _pendingThumbPosition = position;
-        // Cancel/kill any in-flight preview ffmpeg immediately while dragging IN/OUT handles
         _thumbCts?.Cancel();
         _thumbDebounceTimer.Stop();
         _thumbDebounceTimer.Start();
@@ -1051,8 +1199,14 @@ public sealed class MainForm : Form
 
         bool wantsRifeMulti = mode is FluidityMode.Blend480Fps8x or FluidityMode.Blend240Fps4x && preset != QualityPreset.InstantCopy;
         bool hasLegacyRifeOnly = _env is not null && _env.IsRifeReady && !_env.IsRifeV4Model;
+        bool isMultiCut = _timelineState.HasClip && _timelineState.KeptSegmentCount > 1;
 
-        if (_probe is not null && _probe.IsHighFpsSource && wantsRifeMulti)
+        if (_multiCutCopyNoticeActive && isMultiCut)
+        {
+            _pipelineNoticeLabel.Text = "MULTI-CUT REQUIRES RE-ENCODE FOR FRAME ACCURACY — AUTO-SELECTED CQ14";
+            _pipelineNoticeLabel.ForeColor = Theme.Stamp;
+        }
+        else if (_probe is not null && _probe.IsHighFpsSource && wantsRifeMulti)
         {
             _pipelineNoticeLabel.Text = $"SMART SHORTCUT: SOURCE IS {_probe.FrameRate:0.#} FPS — SKIPPING RIFE, DIRECT TMIX ACTIVE";
             _pipelineNoticeLabel.ForeColor = Theme.Stamp;
@@ -1064,7 +1218,12 @@ public sealed class MainForm : Form
         }
         else if (preset == QualityPreset.InstantCopy)
         {
-            _pipelineNoticeLabel.Text = "INSTANT STREAM-COPY TRIM · ZERO RE-ENCODE · LOSSLESS";
+            _pipelineNoticeLabel.Text = "INSTANT STREAM-COPY TRIM · ZERO RE-ENCODE · SINGLE SEGMENT";
+            _pipelineNoticeLabel.ForeColor = Theme.Ink;
+        }
+        else if (isMultiCut)
+        {
+            _pipelineNoticeLabel.Text = $"SEGMENT-ISOLATED PIPELINE ({_timelineState.KeptSegmentCount} CLIPS) · ZERO CROSS-CUT MORPHS · 10MS AUDIO MICRO-FADE";
             _pipelineNoticeLabel.ForeColor = Theme.Ink;
         }
         else
@@ -1083,7 +1242,7 @@ public sealed class MainForm : Form
         double? capMb = BitrateCalculator.GetTargetSizeMbForPreset(preset);
         if (capMb.HasValue)
         {
-            var dur = _probe is not null ? (_timelineBar.TrimOut - _timelineBar.TrimIn) : TimeSpan.FromSeconds(15);
+            var dur = _timelineState.HasClip ? _timelineState.TotalKeptDuration : TimeSpan.FromSeconds(15);
             int srcH = _probe?.Height ?? 1080;
             bool hasAudio = _probe?.HasAudio ?? true;
             var plan = BitrateCalculator.Calculate(capMb.Value, dur, srcH, hasAudio);
@@ -1111,13 +1270,15 @@ public sealed class MainForm : Form
     {
         var available = _env?.AvailableEncoders ?? Array.Empty<string>();
         var encoder = EncoderCommandBuilder.SelectEncoder(available, SelectedCodec, SelectedQualityPreset);
+        var keptSegments = _timelineState.GetKeptSegments(mergeAdjacentKept: true);
 
         var draft = new RenderSettings
         {
             InputPath = _probe!.FilePath,
             OutputPath = string.Empty,
-            TrimStart = _timelineBar.TrimIn,
-            TrimEnd = _timelineBar.TrimOut,
+            TrimStart = keptSegments[0].Start,
+            TrimEnd = keptSegments[^1].End,
+            KeptSegments = keptSegments,
             FluidityMode = SelectedFluidityMode,
             WeightCurve = SelectedWeightCurve,
             BlurIntensity = _blurIntensitySlider.Value,
@@ -1133,7 +1294,7 @@ public sealed class MainForm : Form
 
     private async void OnRenderClicked(object? sender, EventArgs e)
     {
-        if (_probe is null)
+        if (_probe is null || !_timelineState.HasClip)
         {
             PromptLoadClip();
             return;
@@ -1150,8 +1311,10 @@ public sealed class MainForm : Form
             return;
         }
 
+        EnforceMultiCutInstantCopyGuardrail();
         var settings = BuildRenderSettings();
         var plan = ChunkPlanner.Plan(_probe, settings);
+
         if (settings.QualityPreset != QualityPreset.InstantCopy && plan.RequiresRife && !_env.IsRifeReady)
         {
             _setupStripPanel.Visible = true;
@@ -1174,8 +1337,8 @@ public sealed class MainForm : Form
             return;
         }
 
-        SetRenderingState(true);
         _renderCts = new CancellationTokenSource();
+        SetRenderingState(true);
         var progress = new Progress<RenderProgress>(p =>
         {
             _progressBar.IsActive = true;
@@ -1232,14 +1395,17 @@ public sealed class MainForm : Form
         _renderBtn.Enabled = !isRendering;
         _cancelBtn.Enabled = isRendering;
         _loadClipBtn.Enabled = !isRendering;
-        _timelineBar.Enabled = !isRendering;
-        _inTimeBox.Enabled = !isRendering;
-        _outTimeBox.Enabled = !isRendering;
-        _resetTrimBtn.Enabled = !isRendering;
+        _razorTimeline.Enabled = !isRendering;
         _qualityPresetGroup.Enabled = !isRendering;
 
         if (isRendering)
         {
+            _splitBtn.Enabled = false;
+            _toggleCutBtn.Enabled = false;
+            _nudgeBackBtn.Enabled = false;
+            _nudgeFwdBtn.Enabled = false;
+            _undoBtn.Enabled = false;
+            _resetCutsBtn.Enabled = false;
             _fluidityModeGroup.Enabled = false;
             _weightCurveGroup.Enabled = false;
             _blurIntensitySlider.Enabled = false;
@@ -1249,6 +1415,7 @@ public sealed class MainForm : Form
         }
         else
         {
+            UpdateTimelineToolbarUI();
             UpdateControlAvailability();
         }
     }

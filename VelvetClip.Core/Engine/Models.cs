@@ -41,6 +41,23 @@ public enum GpuEncoderKind
     Ffv1Lossless
 }
 
+public readonly record struct TimeRange(TimeSpan Start, TimeSpan End)
+{
+    public TimeSpan Duration => End > Start ? End - Start : TimeSpan.Zero;
+    public double StartSeconds => Start.TotalSeconds;
+    public double EndSeconds => End.TotalSeconds;
+    public double DurationSeconds => Duration.TotalSeconds;
+
+    public static TimeRange FromSeconds(double startSeconds, double endSeconds) =>
+        new(TimeSpan.FromSeconds(Math.Max(0, startSeconds)), TimeSpan.FromSeconds(Math.Max(0, endSeconds)));
+}
+
+public sealed record TimelineSegment(double StartSeconds, double EndSeconds, bool IsKept)
+{
+    public double DurationSeconds => Math.Max(0, EndSeconds - StartSeconds);
+    public TimeRange ToTimeRange() => TimeRange.FromSeconds(StartSeconds, EndSeconds);
+}
+
 public sealed record VideoProbeInfo(
     string FilePath,
     int Width,
@@ -69,6 +86,13 @@ public sealed record VideoProbeInfo(
         return $"{totalMinutes:00}:{ts.Seconds:00}.{ts.Milliseconds / 100:0}";
     }
 
+    public static string FormatTimecodeCenti(TimeSpan ts)
+    {
+        if (ts < TimeSpan.Zero) ts = TimeSpan.Zero;
+        int totalMinutes = (int)ts.TotalMinutes;
+        return $"{totalMinutes:00}:{ts.Seconds:00}.{ts.Milliseconds / 10:00}";
+    }
+
     public static string FormatTimecodePrecise(TimeSpan ts)
     {
         if (ts < TimeSpan.Zero) ts = TimeSpan.Zero;
@@ -83,6 +107,7 @@ public sealed record RenderSettings
     public required string OutputPath { get; init; }
     public TimeSpan TrimStart { get; init; } = TimeSpan.Zero;
     public TimeSpan TrimEnd { get; init; } = TimeSpan.Zero;
+    public IReadOnlyList<TimeRange>? KeptSegments { get; init; }
     public FluidityMode FluidityMode { get; init; } = FluidityMode.Blend480Fps8x;
     public WeightCurve WeightCurve { get; init; } = WeightCurve.Vegas;
     public double BlurIntensity { get; init; } = 1.0;
@@ -92,7 +117,52 @@ public sealed record RenderSettings
     public bool UpscaleTo1440p { get; init; }
     public double ChunkDurationSeconds { get; init; } = 3.0;
 
-    public TimeSpan TrimmedDuration => TrimEnd > TrimStart ? TrimEnd - TrimStart : TimeSpan.Zero;
+    public TimeSpan TrimmedDuration
+    {
+        get
+        {
+            if (KeptSegments is { Count: > 0 })
+            {
+                return TimeSpan.FromSeconds(KeptSegments.Sum(s => s.DurationSeconds));
+            }
+
+            return TrimEnd > TrimStart ? TrimEnd - TrimStart : TimeSpan.Zero;
+        }
+    }
+
+    public IReadOnlyList<TimeRange> GetEffectiveKeptSegments(TimeSpan clipDuration)
+    {
+        if (KeptSegments is { Count: > 0 })
+        {
+            var normalized = new List<TimeRange>(KeptSegments.Count);
+            foreach (var seg in KeptSegments)
+            {
+                TimeSpan start = seg.Start < TimeSpan.Zero ? TimeSpan.Zero : seg.Start;
+                TimeSpan end = clipDuration > TimeSpan.Zero && seg.End > clipDuration ? clipDuration : seg.End;
+                if (end > start)
+                {
+                    normalized.Add(new TimeRange(start, end));
+                }
+            }
+
+            if (normalized.Count > 0)
+            {
+                return normalized;
+            }
+        }
+
+        TimeSpan singleStart = TrimStart < TimeSpan.Zero ? TimeSpan.Zero : TrimStart;
+        TimeSpan singleEnd = TrimEnd <= TimeSpan.Zero || (clipDuration > TimeSpan.Zero && TrimEnd > clipDuration)
+            ? clipDuration
+            : TrimEnd;
+
+        if (singleEnd <= singleStart)
+        {
+            throw new ArgumentException("Trim end must be greater than trim start.");
+        }
+
+        return new[] { new TimeRange(singleStart, singleEnd) };
+    }
 }
 
 public sealed record TmixFilterSpec(
@@ -109,7 +179,11 @@ public sealed record ChunkSegment(
     int EstimatedSourceFrames,
     TimeSpan? ExtractionDurationOverride = null,
     bool HasTailOverlap = false,
-    int ExactOutputFrames = 0)
+    int ExactOutputFrames = 0,
+    int SegmentIndex = 1,
+    int TotalSegments = 1,
+    int ChunkIndexInSegment = 1,
+    int ChunksInSegment = 1)
 {
     public TimeSpan End => Start + Duration;
     public TimeSpan ExtractionDuration => ExtractionDurationOverride ?? Duration;
@@ -123,10 +197,17 @@ public sealed record ChunkPlan(
     bool SkipRifeShortcut,
     double EffectiveHighFps,
     int BlendFactor,
-    string? ShortcutReason)
+    string? ShortcutReason,
+    IReadOnlyList<TimeRange>? KeptSegmentsOverride = null)
 {
-    public TimeSpan TotalDuration => TrimEnd > TrimStart ? TrimEnd - TrimStart : TimeSpan.Zero;
+    public IReadOnlyList<TimeRange> KeptSegments =>
+        KeptSegmentsOverride ?? new[] { new TimeRange(TrimStart, TrimEnd) };
+
+    public TimeSpan TotalDuration =>
+        TimeSpan.FromSeconds(KeptSegments.Sum(s => s.DurationSeconds));
+
     public bool RequiresRife => RifeMultiplier > 1 && !SkipRifeShortcut;
+    public bool IsMultiSegment => KeptSegments.Count > 1;
 }
 
 public sealed record BitratePlan(
@@ -238,16 +319,34 @@ public sealed record RenderProgress(
     int CurrentChunk,
     int TotalChunks,
     TimeSpan? Eta,
-    string Detail = "")
+    string Detail = "",
+    int CurrentSegment = 0,
+    int TotalSegments = 0,
+    int ChunkInSegment = 0,
+    int ChunksInSegment = 0)
 {
     public string FormatStatusLine()
     {
         var pct = Math.Clamp((int)Math.Round(Percent), 0, 100);
-        var chunkPrefix = TotalChunks > 0 ? $"CHUNK {CurrentChunk}/{TotalChunks} · " : string.Empty;
+        string prefix;
+        if (TotalSegments > 1 && CurrentSegment > 0)
+        {
+            string chunkPart = ChunksInSegment > 0 ? $" · CHUNK {ChunkInSegment}/{ChunksInSegment}" : string.Empty;
+            prefix = $"SEG {CurrentSegment}/{TotalSegments}{chunkPart} · ";
+        }
+        else if (TotalChunks > 0)
+        {
+            prefix = $"CHUNK {CurrentChunk}/{TotalChunks} · ";
+        }
+        else
+        {
+            prefix = string.Empty;
+        }
+
         var etaText = Eta.HasValue
             ? $" · ETA {(int)Eta.Value.TotalMinutes:00}:{Eta.Value.Seconds:00}"
             : string.Empty;
-        return $"{chunkPrefix}{StageLabel} · {pct}%{etaText}";
+        return $"{prefix}{StageLabel} · {pct}%{etaText}";
     }
 }
 
@@ -259,7 +358,9 @@ public sealed record RenderReceipt(
     string EncoderBadge,
     TimeSpan Elapsed,
     bool UsedDirectShortcut,
-    bool DownscaledTo720p)
+    bool DownscaledTo720p,
+    TimeSpan KeptDuration = default,
+    int KeptSegmentCount = 1)
 {
     public string OutputFileName => Path.GetFileName(OutputPath);
 
@@ -267,6 +368,11 @@ public sealed record RenderReceipt(
     {
         double inMb = InputSizeBytes / (1024.0 * 1024.0);
         double outMb = OutputSizeBytes / (1024.0 * 1024.0);
-        return $"{OutputFileName} | {inMb:0.0} MB -> {outMb:0.0} MB | {ProfileBadge} {EncoderBadge}";
+        string segTag = KeptSegmentCount > 1
+            ? $" | {KeptSegmentCount} CLIPS ({VideoProbeInfo.FormatTimecodeShort(KeptDuration)})"
+            : KeptDuration > TimeSpan.Zero
+                ? $" | {VideoProbeInfo.FormatTimecodeShort(KeptDuration)}"
+                : string.Empty;
+        return $"{OutputFileName} | {inMb:0.0} MB -> {outMb:0.0} MB{segTag} | {ProfileBadge} {EncoderBadge}";
     }
 }
