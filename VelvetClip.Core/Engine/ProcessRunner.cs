@@ -4,6 +4,7 @@ using System.Text;
 namespace VelvetClip.Core.Engine;
 
 public sealed record ProcessExecutionResult(int ExitCode, string StdOut, string StdErr);
+public sealed record ProcessBinaryResult(int ExitCode, byte[] StdOutBytes, string StdErr);
 
 /// <summary>
 /// Launches CLI subprocesses with zero CMD window flashes (UseShellExecute = false, CreateNoWindow = true),
@@ -11,6 +12,43 @@ public sealed record ProcessExecutionResult(int ExitCode, string StdOut, string 
 /// </summary>
 public static class ProcessRunner
 {
+    public static async Task<ProcessBinaryResult> RunCaptureBinaryAsync(
+        ProcessCommandSpec spec,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var psi = spec.ToProcessStartInfo(redirectOutput: true, redirectError: true);
+        using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+
+        if (!process.Start())
+        {
+            throw new InvalidOperationException($"Failed to start process: {spec.FileName}");
+        }
+
+        using var reg = cancellationToken.Register(() => TryKillProcessTree(process));
+
+        using var stdoutMs = new MemoryStream();
+        var stderr = new StringBuilder();
+
+        Task copyOutTask = process.StandardOutput.BaseStream.CopyToAsync(stdoutMs, cancellationToken);
+        Task stderrTask = PumpStreamAsync(process.StandardError, line => stderr.AppendLine(line));
+
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(copyOutTask, stderrTask).ConfigureAwait(false);
+            return new ProcessBinaryResult(process.ExitCode, stdoutMs.ToArray(), stderr.ToString());
+        }
+        catch (OperationCanceledException)
+        {
+            TryKillProcessTree(process);
+            try { await Task.WhenAll(copyOutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false); }
+            catch { /* Ignore stream drain errors after kill */ }
+            throw;
+        }
+    }
+
     public static async Task<ProcessExecutionResult> RunBufferedAsync(
         ProcessCommandSpec spec,
         CancellationToken cancellationToken = default)

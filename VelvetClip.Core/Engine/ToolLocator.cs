@@ -154,6 +154,32 @@ public static class ToolLocator
         }
     }
 
+    public static bool IsRifeV4OrNewerModel(string? modelNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(modelNameOrPath))
+        {
+            return false;
+        }
+
+        string name = Path.GetFileName(
+            modelNameOrPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = modelNameOrPath;
+        }
+
+        // Matches rife-v4, rife-v4.6, rife-v4.15, rife-v4.26, rife-v5+, etc.
+        // Rejects legacy 2x-only models such as rife-v2.3, rife-v3.1, rife-HD, rife-UHD, rife-anime.
+        var match = System.Text.RegularExpressions.Regex.Match(
+            name,
+            @"rife[-_]?v(\d+)(?:\.(\d+))?",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        return match.Success &&
+               int.TryParse(match.Groups[1].Value, out int major) &&
+               major >= 4;
+    }
+
     private static int ScoreModelDirectory(string dir)
     {
         string name = Path.GetFileName(dir).ToLowerInvariant();
@@ -163,7 +189,7 @@ public static class ToolLocator
             return 90;
         if (name.Contains("v4.6"))
             return 80;
-        if (name.Contains("v4"))
+        if (IsRifeV4OrNewerModel(name))
             return 70;
         return 50;
     }

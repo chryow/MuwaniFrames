@@ -21,8 +21,6 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _thumbCts;
     private readonly System.Windows.Forms.Timer _thumbDebounceTimer;
     private TimeSpan _pendingThumbPosition;
-    private readonly string _thumbSessionDir;
-    private readonly string _thumbTempPath;
     private bool _updatingTrimText;
 
     // Header & Setup Strip
@@ -71,11 +69,8 @@ public sealed class MainForm : Form
     {
         _logger = logger;
         _engine = new VideoPipelineEngine(logger);
-        _thumbSessionDir = Path.Combine(Path.GetTempPath(), $"velvetclip_preview_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(_thumbSessionDir);
-        _thumbTempPath = Path.Combine(_thumbSessionDir, "preview.jpg");
 
-        _thumbDebounceTimer = new System.Windows.Forms.Timer { Interval = 140 };
+        _thumbDebounceTimer = new System.Windows.Forms.Timer { Interval = 100 };
         _thumbDebounceTimer.Tick += async (_, _) =>
         {
             _thumbDebounceTimer.Stop();
@@ -729,15 +724,21 @@ public sealed class MainForm : Form
             _hardwareBadgePanel.Invalidate();
 
             string ffmpegState = _env.IsFfmpegReady ? "[ READY ]" : "[ MISSING ]";
-            string rifeState = _env.IsRifeReady ? $"[ READY · {_env.RifeModelName} ]" : "[ MISSING ]";
+            string rifeState = _env.IsRifeArbitraryFpsReady
+                ? $"[ READY · {_env.RifeModelName} ]"
+                : _env.IsRifeReady
+                    ? $"[ LEGACY 2X ONLY · {_env.RifeModelName} — NEED RIFE-V4+ ]"
+                    : "[ MISSING ]";
             _setupStatusLabel.Text = $"FFMPEG {ffmpegState}  ·  RIFE {rifeState}";
-            _setupStatusLabel.ForeColor = (_env.IsFfmpegReady && _env.IsRifeReady) ? Theme.Ink : Theme.Stamp;
+            _setupStatusLabel.ForeColor = (_env.IsFfmpegReady && _env.IsRifeArbitraryFpsReady) ? Theme.Ink : Theme.Stamp;
 
-            // Show guided setup strip automatically when either binary is missing
-            bool anyMissing = !_env.IsFfmpegReady || !_env.IsRifeReady;
-            _setupStripPanel.Visible = anyMissing;
-            _autoSetupBtn.Enabled = anyMissing;
-            _autoSetupBtn.Text = anyMissing ? "AUTO-SETUP" : "ALL READY";
+            // Show guided setup strip automatically when any binary is missing or RIFE model is legacy 2x-only
+            bool needsSetup = !_env.IsFfmpegReady || !_env.IsRifeArbitraryFpsReady;
+            _setupStripPanel.Visible = needsSetup;
+            _autoSetupBtn.Enabled = !_env.IsFfmpegReady || !_env.IsRifeReady;
+            _autoSetupBtn.Text = (!_env.IsFfmpegReady || !_env.IsRifeReady)
+                ? "AUTO-SETUP"
+                : _env.IsRifeV4Model ? "ALL READY" : "GET RIFE-V4+";
 
             UpdateDynamicEstimates();
             _logger.Info($"Environment scanned: FFMPEG={ffmpegState}, RIFE={rifeState}, Encoders=[{string.Join(", ", _env.AvailableEncoders)}]");
@@ -945,6 +946,8 @@ public sealed class MainForm : Form
     private void RequestDebouncedThumbnail(TimeSpan position)
     {
         _pendingThumbPosition = position;
+        // Cancel/kill any in-flight preview ffmpeg immediately while dragging IN/OUT handles
+        _thumbCts?.Cancel();
         _thumbDebounceTimer.Stop();
         _thumbDebounceTimer.Start();
     }
@@ -963,27 +966,23 @@ public sealed class MainForm : Form
 
         try
         {
-            var imgPath = await _engine.ExtractThumbnailAsync(
+            byte[]? bytes = await _engine.ExtractThumbnailBytesAsync(
                 _env.FfmpegPath,
                 _probe.FilePath,
                 position,
-                _thumbTempPath,
                 token);
 
-            if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(imgPath) || !File.Exists(imgPath))
+            if (token.IsCancellationRequested || bytes is null || bytes.Length == 0)
             {
                 return;
             }
 
-            // Load image into memory so temp file is never locked
-            byte[] bytes = await File.ReadAllBytesAsync(imgPath, token);
             using var ms = new MemoryStream(bytes);
-            var loaded = Image.FromStream(ms);
+            using var loaded = Image.FromStream(ms);
 
             var old = _previewImage;
             _previewImage = new Bitmap(loaded);
             old?.Dispose();
-            loaded.Dispose();
             _previewBox.Invalidate();
         }
         catch (OperationCanceledException)
@@ -1050,9 +1049,17 @@ public sealed class MainForm : Form
         var available = _env?.AvailableEncoders ?? Array.Empty<string>();
         var encoder = EncoderCommandBuilder.SelectEncoder(available, SelectedCodec, preset);
 
-        if (_probe is not null && _probe.IsHighFpsSource && mode is FluidityMode.Blend480Fps8x or FluidityMode.Blend240Fps4x && preset != QualityPreset.InstantCopy)
+        bool wantsRifeMulti = mode is FluidityMode.Blend480Fps8x or FluidityMode.Blend240Fps4x && preset != QualityPreset.InstantCopy;
+        bool hasLegacyRifeOnly = _env is not null && _env.IsRifeReady && !_env.IsRifeV4Model;
+
+        if (_probe is not null && _probe.IsHighFpsSource && wantsRifeMulti)
         {
             _pipelineNoticeLabel.Text = $"SMART SHORTCUT: SOURCE IS {_probe.FrameRate:0.#} FPS — SKIPPING RIFE, DIRECT TMIX ACTIVE";
+            _pipelineNoticeLabel.ForeColor = Theme.Stamp;
+        }
+        else if (wantsRifeMulti && hasLegacyRifeOnly)
+        {
+            _pipelineNoticeLabel.Text = $"WARNING: '{_env!.RifeModelName}' IS 2X-ONLY — INSTALL RIFE-V4.6+ IN TOOLS/MODELS/ FOR 4X/8X";
             _pipelineNoticeLabel.ForeColor = Theme.Stamp;
         }
         else if (preset == QualityPreset.InstantCopy)
@@ -1062,7 +1069,7 @@ public sealed class MainForm : Form
         }
         else
         {
-            _pipelineNoticeLabel.Text = "3S CHUNKED SCRATCH PIPELINE · ZERO CMD WINDOWS · FULL CANCEL";
+            _pipelineNoticeLabel.Text = "3S OVERLAP-CHUNKED PIPELINE · SINGLE-PASS AUDIO MUX · ZERO CMD WINDOWS";
             _pipelineNoticeLabel.ForeColor = Theme.Graphite;
         }
 
@@ -1088,14 +1095,14 @@ public sealed class MainForm : Form
         if (preset == QualityPreset.TrueLossless)
         {
             string note = encoder.Kind == GpuEncoderKind.Nvenc
-                ? $"EST: {encoder.FfmpegEncoderName.ToUpperInvariant()} -tune lossless (.MP4)"
+                ? $"EST: {encoder.FfmpegEncoderName.ToUpperInvariant()} -preset p7 -tune lossless (.MP4)"
                 : "EST: FFV1 TRUE LOSSLESS FALLBACK (.MKV)";
             _estimateLabel.Text = note;
             _estimateLabel.ForeColor = Theme.Ink;
             return;
         }
 
-        string upscaleTag = _upscale1440Check.Checked ? " · 1440P UPSCALE" : string.Empty;
+        string upscaleTag = _upscale1440Check.Checked ? " · 1440P LANCZOS" : string.Empty;
         _estimateLabel.Text = $"EST: CQ14 {encoder.DisplayBadge} ({encoder.FfmpegEncoderName}) · {SelectedOutputFps}FPS{upscaleTag}";
         _estimateLabel.ForeColor = Theme.Graphite;
     }
@@ -1151,6 +1158,17 @@ public sealed class MainForm : Form
             MessageBox.Show(
                 "rife-ncnn-vulkan.exe or its rife-v4.6 model folder is missing.\nClick AUTO-SETUP or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
                 "VelvetClip — Missing RIFE",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (settings.QualityPreset != QualityPreset.InstantCopy && plan.RequiresRife && !_env.IsRifeV4Model)
+        {
+            _setupStripPanel.Visible = true;
+            MessageBox.Show(
+                $"Detected RIFE model '{_env.RifeModelName ?? "unknown"}' is a legacy 2x-only model and does not support arbitrary -n {plan.RifeMultiplier}x interpolation.\n\nInstall a rife-v4+ model (such as rife-v4.6) in tools/models/ or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
+                "VelvetClip — RIFE v4+ Model Required",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             return;
@@ -1282,21 +1300,10 @@ public sealed class MainForm : Form
         _renderCts?.Cancel();
         _setupCts?.Cancel();
         _thumbCts?.Cancel();
+        _thumbCts?.Dispose();
         _thumbDebounceTimer.Stop();
         _thumbDebounceTimer.Dispose();
         _previewImage?.Dispose();
-
-        try
-        {
-            if (Directory.Exists(_thumbSessionDir))
-            {
-                Directory.Delete(_thumbSessionDir, recursive: true);
-            }
-        }
-        catch
-        {
-            // Ignore temp cleanup failure
-        }
     }
 
     private sealed class DoubleBufferedPanel : Panel

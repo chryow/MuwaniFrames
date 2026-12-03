@@ -68,6 +68,18 @@ public sealed class VideoPipelineEngine
         return FfprobeParser.Parse(res.StdOut, safeInput, size);
     }
 
+    public async Task<byte[]?> ExtractThumbnailBytesAsync(
+        string ffmpegPath,
+        string inputPath,
+        TimeSpan position,
+        CancellationToken cancellationToken = default)
+    {
+        string safeInput = ValidateLocalInputPath(inputPath);
+        var spec = EncoderCommandBuilder.BuildThumbnailPipeCommand(ffmpegPath, safeInput, position);
+        var res = await ProcessRunner.RunCaptureBinaryAsync(spec, cancellationToken).ConfigureAwait(false);
+        return res.ExitCode == 0 && res.StdOutBytes.Length > 0 ? res.StdOutBytes : null;
+    }
+
     public async Task<string?> ExtractThumbnailAsync(
         string ffmpegPath,
         string inputPath,
@@ -167,7 +179,8 @@ public sealed class VideoPipelineEngine
                 tmixSpec,
                 encoder,
                 bitratePlan,
-                outputPath);
+                outputPath,
+                decimationFactor: tmixSpec is not null ? plan.BlendFactor : null);
 
             _logger.Info($"Direct render command: {directSpec.ToCommandLineString()}");
 
@@ -201,6 +214,12 @@ public sealed class VideoPipelineEngine
                 "rife-ncnn-vulkan.exe or RIFE model folder is missing. Run Auto-Setup or switch to Direct Blend / No Interpolation.");
         }
 
+        if (!env.IsRifeV4Model)
+        {
+            throw new InvalidOperationException(
+                $"Detected RIFE model '{env.RifeModelName ?? "unknown"}' is a legacy 2x-only model and does not support arbitrary -n {plan.RifeMultiplier}x interpolation. Install a rife-v4+ model (e.g. rife-v4.6) into tools/models/.");
+        }
+
         string tempRoot = Path.Combine(Path.GetTempPath(), $"velvetclip_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
         var renderedChunkPaths = new List<string>();
@@ -227,7 +246,7 @@ public sealed class VideoPipelineEngine
 
                 try
                 {
-                    // Step A: Extract source PNG frames for this 3-second chunk (10% of chunk slice)
+                    // Step A: Extract source PNG frames for this 3-second chunk (+1 overlap frame on non-final chunks)
                     progress?.Report(new RenderProgress(
                         chunkBase,
                         $"EXTRACTING -> RIFE {plan.RifeMultiplier}X",
@@ -282,9 +301,11 @@ public sealed class VideoPipelineEngine
                     // Wipe source PNGs immediately before FFmpeg encode to further reduce peak SSD usage
                     TryDeleteDirectory(rawFramesDir);
 
-                    // Step C: Blend via FFmpeg tmix and encode chunk (28% of chunk slice)
-                    double actualChunkSourceFps = actualExtracted / Math.Max(0.1, seg.Duration.TotalSeconds);
-                    double interpolatedFps = actualChunkSourceFps * plan.RifeMultiplier;
+                    // Step C: Blend via FFmpeg tmix + explicit frame decimation and encode video-only chunk capped to ExactOutputFrames
+                    double sourceFps = probe.FrameRate > 1.0
+                        ? probe.FrameRate
+                        : actualExtracted / Math.Max(0.1, seg.ExtractionDuration.TotalSeconds);
+                    double interpolatedFps = sourceFps * plan.RifeMultiplier;
 
                     var encodeSpec = EncoderCommandBuilder.BuildEncodeRifeChunkCommand(
                         env.FfmpegPath,
@@ -295,7 +316,9 @@ public sealed class VideoPipelineEngine
                         encoder,
                         bitratePlan,
                         probe.Height,
-                        chunkVideoPath);
+                        chunkVideoPath,
+                        decimationFactor: plan.BlendFactor,
+                        exactOutputFrames: seg.ExactOutputFrames);
 
                     _logger.Info($"Chunk {seg.Index}/{totalChunks} Encode: {encodeSpec.ToCommandLineString()}");
 

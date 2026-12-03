@@ -74,7 +74,34 @@ public static class EncoderCommandBuilder
     }
 
     /// <summary>
-    /// Extracts a single JPEG/PNG thumbnail frame via fast keyframe seek for live timeline scrubbing.
+    /// Extracts a single PNG preview frame to stdout via fast keyframe seek (-ss before -i)
+    /// for zero-disk-I/O timeline scrubbing.
+    /// </summary>
+    public static ProcessCommandSpec BuildThumbnailPipeCommand(
+        string ffmpegPath,
+        string inputPath,
+        TimeSpan position,
+        int maxWidth = 420)
+    {
+        string ts = FormatSeconds(Math.Max(0, position.TotalSeconds));
+        return new ProcessCommandSpec(
+            ffmpegPath,
+            new[]
+            {
+                "-hide_banner",
+                "-loglevel", "error",
+                "-ss", ts,
+                "-i", inputPath,
+                "-frames:v", "1",
+                "-vf", $"scale='min({maxWidth},iw)':-2:flags=fast_bilinear",
+                "-f", "image2pipe",
+                "-vcodec", "png",
+                "-"
+            });
+    }
+
+    /// <summary>
+    /// Extracts a single JPEG/PNG thumbnail frame to disk via fast keyframe seek (-ss before -i).
     /// </summary>
     public static ProcessCommandSpec BuildThumbnailSeekCommand(
         string ffmpegPath,
@@ -101,7 +128,8 @@ public static class EncoderCommandBuilder
     }
 
     /// <summary>
-    /// Extracts source frames for a single 3-second chunk into PNG files for RIFE interpolation.
+    /// Extracts source frames for a single 3-second chunk (plus 1-frame tail overlap for non-final chunks)
+    /// using fast low-compression PNG encoding (-c:v png -compression_level 1).
     /// </summary>
     public static ProcessCommandSpec BuildExtractChunkFramesCommand(
         string ffmpegPath,
@@ -118,9 +146,10 @@ public static class EncoderCommandBuilder
                 "-loglevel", "error",
                 "-y",
                 "-ss", FormatSeconds(segment.Start.TotalSeconds),
-                "-t", FormatSeconds(segment.Duration.TotalSeconds),
+                "-t", FormatSeconds(segment.ExtractionDuration.TotalSeconds),
                 "-i", inputPath,
                 "-vsync", "0",
+                "-c:v", "png",
                 "-compression_level", "1",
                 outPattern
             });
@@ -150,7 +179,8 @@ public static class EncoderCommandBuilder
     }
 
     /// <summary>
-    /// Encodes interpolated RIFE PNG frames through weighted FFmpeg tmix frame-blending into a video chunk.
+    /// Encodes 1-indexed interpolated RIFE PNG frames through weighted FFmpeg tmix + explicit frame decimation
+    /// into a video-only (-an) chunk, capped to ExactOutputFrames to trim the trailing overlap seamlessly.
     /// </summary>
     public static ProcessCommandSpec BuildEncodeRifeChunkCommand(
         string ffmpegPath,
@@ -161,11 +191,14 @@ public static class EncoderCommandBuilder
         EncoderSelection encoder,
         BitratePlan? bitratePlan,
         int sourceHeight,
-        string outputChunkPath)
+        string outputChunkPath,
+        int? decimationFactor = null,
+        int? exactOutputFrames = null)
     {
         int effectiveOutputFps = bitratePlan?.EnforcedFps ?? settings.OutputFps;
+        int factor = decimationFactor ?? Math.Max(1, (int)Math.Round(interpolatedFps / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero));
         string inputPattern = Path.Combine(interpolatedFramesDir, "%08d.png");
-        string vf = BuildVideoFilterChain(tmixSpec, effectiveOutputFps, settings, bitratePlan, sourceHeight);
+        string vf = BuildVideoFilterChain(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, sourceHeight);
 
         var args = new List<string>
         {
@@ -174,6 +207,7 @@ public static class EncoderCommandBuilder
             "-progress", "pipe:1",
             "-nostats",
             "-y",
+            "-start_number", "1",
             "-framerate", FormatFps(interpolatedFps),
             "-i", inputPattern,
             "-an",
@@ -181,6 +215,12 @@ public static class EncoderCommandBuilder
             "-fps_mode", "cfr",
             "-r", effectiveOutputFps.ToString(CultureInfo.InvariantCulture)
         };
+
+        if (exactOutputFrames.HasValue && exactOutputFrames.Value > 0)
+        {
+            args.Add("-frames:v");
+            args.Add(exactOutputFrames.Value.ToString(CultureInfo.InvariantCulture));
+        }
 
         AppendVideoEncoderArgs(args, encoder, settings.QualityPreset, bitratePlan, includeFaststart: false);
 
@@ -195,7 +235,8 @@ public static class EncoderCommandBuilder
     }
 
     /// <summary>
-    /// Concatenates rendered video chunks cleanly via FFmpeg concat demuxer and muxes trimmed original audio.
+    /// Concatenates rendered video-only chunks via FFmpeg concat demuxer and muxes original audio
+    /// in a single final pass trimmed cleanly to [trimIn, trimOut].
     /// </summary>
     public static ProcessCommandSpec BuildConcatAndMuxCommand(
         string ffmpegPath,
@@ -217,18 +258,20 @@ public static class EncoderCommandBuilder
             "-i", concatListPath
         };
 
+        TimeSpan trimEnd = settings.TrimEnd > settings.TrimStart ? settings.TrimEnd : probe.Duration;
+
         if (probe.HasAudio)
         {
             args.Add("-ss");
             args.Add(FormatSeconds(settings.TrimStart.TotalSeconds));
-            args.Add("-t");
-            args.Add(FormatSeconds(settings.TrimmedDuration.TotalSeconds));
+            args.Add("-to");
+            args.Add(FormatSeconds(trimEnd.TotalSeconds));
             args.Add("-i");
             args.Add(originalInputPath);
             args.Add("-map");
             args.Add("0:v:0");
             args.Add("-map");
-            args.Add("1:a:0?");
+            args.Add("1:a?");
         }
         else
         {
@@ -261,7 +304,7 @@ public static class EncoderCommandBuilder
 
     /// <summary>
     /// Builds a direct single-pass FFmpeg command for:
-    /// - 240fps+ high-FPS shortcut / Direct Blend mode (tmix directly on trimmed source)
+    /// - 240fps+ high-FPS shortcut / Direct Blend mode (tmix + explicit decimation directly on trimmed source)
     /// - Frame-accurate Visually Lossless / True Lossless / Discord Cap trim without RIFE
     /// </summary>
     public static ProcessCommandSpec BuildDirectRenderCommand(
@@ -271,10 +314,14 @@ public static class EncoderCommandBuilder
         TmixFilterSpec? tmixSpec,
         EncoderSelection encoder,
         BitratePlan? bitratePlan,
-        string outputPath)
+        string outputPath,
+        int? decimationFactor = null)
     {
         int effectiveOutputFps = bitratePlan?.EnforcedFps ?? settings.OutputFps;
-        string? vf = BuildVideoFilterChainOrNull(tmixSpec, effectiveOutputFps, settings, bitratePlan, probe.Height);
+        int? factor = tmixSpec is not null
+            ? (decimationFactor ?? Math.Max(1, (int)Math.Round(probe.FrameRate / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero)))
+            : null;
+        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height);
 
         var args = new List<string>
         {
@@ -363,17 +410,19 @@ public static class EncoderCommandBuilder
 
     public static string BuildVideoFilterChain(
         TmixFilterSpec tmixSpec,
+        int decimationFactor,
         int outputFps,
         RenderSettings settings,
         BitratePlan? bitratePlan,
         int sourceHeight)
     {
-        return BuildVideoFilterChainOrNull(tmixSpec, outputFps, settings, bitratePlan, sourceHeight)
+        return BuildVideoFilterChainOrNull(tmixSpec, decimationFactor, outputFps, settings, bitratePlan, sourceHeight)
                ?? $"fps={outputFps}";
     }
 
     public static string? BuildVideoFilterChainOrNull(
         TmixFilterSpec? tmixSpec,
+        int? decimationFactor,
         int outputFps,
         RenderSettings settings,
         BitratePlan? bitratePlan,
@@ -383,22 +432,24 @@ public static class EncoderCommandBuilder
 
         if (tmixSpec is not null)
         {
+            int factor = Math.Max(1, decimationFactor ?? tmixSpec.FrameCount);
             filters.Add(tmixSpec.FilterExpression);
-            filters.Add($"fps={outputFps}");
+            filters.Add($"select='not(mod(n\\,{factor}))'");
+            filters.Add($"setpts=N/({outputFps}*TB)");
         }
         else if (bitratePlan is not null)
         {
             filters.Add($"fps={outputFps}");
         }
 
-        // Apply scaling AFTER fps decimation so scaling only processes 60fps instead of 480fps.
+        // Apply scaling AFTER frame decimation so scaling only processes 60/120fps instead of 480fps.
         if (bitratePlan?.ShouldDownscaleTo720p == true)
         {
             filters.Add("scale=-2:720:flags=lanczos");
         }
-        else if (settings.UpscaleTo1440p && sourceHeight < 1440 && bitratePlan is null)
+        else if (settings.UpscaleTo1440p && bitratePlan is null)
         {
-            filters.Add("scale=-2:1440:flags=lanczos");
+            filters.Add("scale=2560:1440:flags=lanczos");
         }
 
         return filters.Count > 0 ? string.Join(",", filters) : null;
@@ -418,13 +469,12 @@ public static class EncoderCommandBuilder
         {
             if (encoder.Kind == GpuEncoderKind.Nvenc)
             {
+                // NVENC rejects -tune lossless combined with -cq or -rc vbr; keep True Lossless flags clean.
                 args.AddRange(new[]
                 {
                     "-preset", "p7",
                     "-tune", "lossless",
-                    "-rc", "constqp",
-                    "-qp", "0",
-                    "-pix_fmt", "yuv444p"
+                    "-pix_fmt", "yuv420p"
                 });
                 if (includeFaststart)
                 {

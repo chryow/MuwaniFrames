@@ -25,7 +25,9 @@ public static class ChunkPlanner
         }
 
         double sourceFps = probe.FrameRate > 1.0 ? probe.FrameRate : 60.0;
-        int outputFps = settings.OutputFps is 60 or 120 ? settings.OutputFps : 60;
+        int outputFps = BitrateCalculator.GetTargetSizeMbForPreset(settings.QualityPreset).HasValue
+            ? 60
+            : (settings.OutputFps is 60 or 120 ? settings.OutputFps : 60);
         double chunkLenSec = settings.ChunkDurationSeconds > 0.25
             ? settings.ChunkDurationSeconds
             : DefaultChunkSeconds;
@@ -67,12 +69,13 @@ public static class ChunkPlanner
             ? 1
             : Math.Max(2, (int)Math.Round(effectiveHighFps / outputFps, MidpointRounding.AwayFromZero));
 
-        // Build non-overlapping temporal segments covering [trimStart, trimEnd] with exact continuity.
+        // Build non-overlapping logical temporal segments covering [trimStart, trimEnd] with exact continuity.
+        // Non-final RIFE chunks extract 1 extra source frame at the tail (chunkEnd + 1 / sourceFps)
+        // so RIFE + tmix interpolate seamlessly across the chunk boundary, then cap output to ExactOutputFrames.
         var totalDuration = trimEnd - trimStart;
         var segments = new List<ChunkSegment>();
+        TimeSpan oneSourceFrame = TimeSpan.FromSeconds(1.0 / sourceFps);
 
-        // Only split into temporal chunks when RIFE is actually going to extract PNG scratch frames.
-        // Direct blend or no-interpolation runs in a single FFmpeg pass with zero PNG scratch frames.
         if (effectiveRifeMultiplier > 1)
         {
             double totalSec = totalDuration.TotalSeconds;
@@ -91,19 +94,32 @@ public static class ChunkPlanner
             TimeSpan cursor = trimStart;
             for (int i = 0; i < chunkCount; i++)
             {
-                TimeSpan nextEnd = i == chunkCount - 1
+                bool isFinal = i == chunkCount - 1;
+                TimeSpan nextEnd = isFinal
                     ? trimEnd
                     : TimeSpan.FromSeconds(Math.Min(trimEnd.TotalSeconds, cursor.TotalSeconds + chunkLenSec));
 
                 TimeSpan segDuration = nextEnd - cursor;
-                int estimatedFrames = Math.Max(2, (int)Math.Round(segDuration.TotalSeconds * sourceFps));
+                bool hasTailOverlap = !isFinal;
+                TimeSpan extractionDuration = hasTailOverlap ? segDuration + oneSourceFrame : segDuration;
+
+                if (probe.Duration > TimeSpan.Zero && cursor + extractionDuration > probe.Duration)
+                {
+                    extractionDuration = probe.Duration - cursor;
+                }
+
+                int estimatedFrames = Math.Max(2, (int)Math.Round(extractionDuration.TotalSeconds * sourceFps));
+                int exactOutputFrames = Math.Max(1, (int)Math.Round(segDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
 
                 segments.Add(new ChunkSegment(
                     Index: i + 1,
                     TotalChunks: chunkCount,
                     Start: cursor,
                     Duration: segDuration,
-                    EstimatedSourceFrames: estimatedFrames));
+                    EstimatedSourceFrames: estimatedFrames,
+                    ExtractionDurationOverride: extractionDuration,
+                    HasTailOverlap: hasTailOverlap,
+                    ExactOutputFrames: exactOutputFrames));
 
                 cursor = nextEnd;
             }
@@ -111,12 +127,16 @@ public static class ChunkPlanner
         else
         {
             int estimatedFrames = Math.Max(1, (int)Math.Round(totalDuration.TotalSeconds * sourceFps));
+            int exactOutputFrames = Math.Max(1, (int)Math.Round(totalDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
             segments.Add(new ChunkSegment(
                 Index: 1,
                 TotalChunks: 1,
                 Start: trimStart,
                 Duration: totalDuration,
-                EstimatedSourceFrames: estimatedFrames));
+                EstimatedSourceFrames: estimatedFrames,
+                ExtractionDurationOverride: totalDuration,
+                HasTailOverlap: false,
+                ExactOutputFrames: exactOutputFrames));
         }
 
         return new ChunkPlan(

@@ -68,12 +68,14 @@ public sealed class EncoderCommandBuilderTests
         var tmix = WeightCurveGenerator.Generate(8, WeightCurve.Vegas, 1.0);
 
         var cmd = EncoderCommandBuilder.BuildDirectRenderCommand(
-            "ffmpeg.exe", SampleProbe, settings, tmix, enc, bitratePlan: null, settings.OutputPath);
+            "ffmpeg.exe", SampleProbe, settings, tmix, enc, bitratePlan: null, settings.OutputPath, decimationFactor: 8);
 
         string joined = string.Join(" ", cmd.Arguments);
         Assert.Contains("-c:v h264_nvenc", joined);
         Assert.Contains("-preset p7 -tune hq -rc vbr -cq 14 -b:v 0 -pix_fmt yuv420p -movflags +faststart", joined);
         Assert.Contains(tmix.FilterExpression, joined);
+        Assert.Contains("select='not(mod(n\\,8))',setpts=N/(60*TB)", joined);
+        Assert.Contains("-r 60", joined);
 
         var psi = cmd.ToProcessStartInfo();
         Assert.False(psi.UseShellExecute);
@@ -110,7 +112,7 @@ public sealed class EncoderCommandBuilderTests
     }
 
     [Fact]
-    public void TrueLossless_UsesNvencTuneLosslessOrFfv1MkvFallback()
+    public void TrueLosslessNvenc_EmitsTuneLosslessAndExcludesCqAndRcVbr()
     {
         var settings = new RenderSettings
         {
@@ -122,16 +124,120 @@ public sealed class EncoderCommandBuilderTests
             QualityPreset = QualityPreset.TrueLossless
         };
 
-        var nvenc = EncoderCommandBuilder.SelectEncoder(new[] { "h264_nvenc" }, VideoCodec.H264, QualityPreset.TrueLossless);
-        var nvencCmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg.exe", SampleProbe, settings, null, nvenc, null, "master.mp4");
-        Assert.Contains("-tune lossless", string.Join(" ", nvencCmd.Arguments));
-        Assert.Contains("-qp 0", string.Join(" ", nvencCmd.Arguments));
+        // H.264 NVENC True Lossless
+        var h264Nvenc = EncoderCommandBuilder.SelectEncoder(new[] { "h264_nvenc" }, VideoCodec.H264, QualityPreset.TrueLossless);
+        var h264Cmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg.exe", SampleProbe, settings, null, h264Nvenc, null, "master.mp4");
+        string h264Args = string.Join(" ", h264Cmd.Arguments);
 
+        Assert.Contains("-c:v h264_nvenc -preset p7 -tune lossless -pix_fmt yuv420p", h264Args);
+        Assert.DoesNotContain("-cq", h264Args);
+        Assert.DoesNotContain("-rc vbr", h264Args);
+
+        // HEVC NVENC True Lossless
+        var hevcNvenc = EncoderCommandBuilder.SelectEncoder(new[] { "hevc_nvenc" }, VideoCodec.Hevc, QualityPreset.TrueLossless);
+        var hevcCmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg.exe", SampleProbe, settings with { Codec = VideoCodec.Hevc }, null, hevcNvenc, null, "master.mp4");
+        string hevcArgs = string.Join(" ", hevcCmd.Arguments);
+
+        Assert.Contains("-c:v hevc_nvenc -preset p7 -tune lossless", hevcArgs);
+        Assert.DoesNotContain("-cq", hevcArgs);
+        Assert.DoesNotContain("-rc vbr", hevcArgs);
+
+        // Software FFV1 fallback
         var ffv1 = EncoderCommandBuilder.SelectEncoder(new[] { "libx264" }, VideoCodec.H264, QualityPreset.TrueLossless);
         Assert.Equal(GpuEncoderKind.Ffv1Lossless, ffv1.Kind);
         Assert.Equal(".mkv", ffv1.ContainerExtension);
         var ffv1Cmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg.exe", SampleProbe, settings, null, ffv1, null, "master.mkv");
         Assert.Contains("-c:v ffv1", string.Join(" ", ffv1Cmd.Arguments));
+    }
+
+    [Fact]
+    public void ChunkExtractionRifeEncodeAndSinglePassAudioMux_EmitSeamlessPipelineFlags()
+    {
+        var settings = new RenderSettings
+        {
+            InputPath = "clip.mp4",
+            OutputPath = "out.mp4",
+            TrimStart = TimeSpan.FromSeconds(2.0),
+            TrimEnd = TimeSpan.FromSeconds(8.0),
+            FluidityMode = FluidityMode.Blend480Fps8x,
+            OutputFps = 60,
+            UpscaleTo1440p = true
+        };
+
+        var plan = ChunkPlanner.Plan(SampleProbe, settings);
+        Assert.Equal(2, plan.Segments.Count);
+        var firstChunk = plan.Segments[0];
+        Assert.True(firstChunk.HasTailOverlap);
+        Assert.Equal(180, firstChunk.ExactOutputFrames);
+
+        // 1. Frame extraction: fast PNG compression + 1-frame overlap extraction duration
+        var extractCmd = EncoderCommandBuilder.BuildExtractChunkFramesCommand("ffmpeg.exe", "clip.mp4", firstChunk, "in_dir");
+        string extractArgs = string.Join(" ", extractCmd.Arguments);
+        Assert.Contains("-c:v png -compression_level 1", extractArgs);
+        Assert.Contains($"-t {EncoderCommandBuilder.FormatSeconds(firstChunk.ExtractionDuration.TotalSeconds)}", extractArgs);
+
+        // 2. RIFE re-assembly: -start_number 1, tmix + select + setpts decimation, 2560x1440 Lanczos upscale, -an, -frames:v 180
+        var enc = EncoderCommandBuilder.SelectEncoder(new[] { "h264_nvenc" }, VideoCodec.H264, QualityPreset.VisuallyLosslessCq14);
+        var tmix = WeightCurveGenerator.Generate(8, WeightCurve.Vegas, 1.0);
+        var encodeCmd = EncoderCommandBuilder.BuildEncodeRifeChunkCommand(
+            "ffmpeg.exe", "rife_out", 480.0, tmix, settings, enc, null, 1080, "seg_001.mp4",
+            decimationFactor: plan.BlendFactor,
+            exactOutputFrames: firstChunk.ExactOutputFrames);
+        string encodeArgs = string.Join(" ", encodeCmd.Arguments);
+
+        int startNumIdx = encodeCmd.Arguments.ToList().IndexOf("-start_number");
+        int inputIdx = encodeCmd.Arguments.ToList().IndexOf("-i");
+        Assert.True(startNumIdx >= 0 && startNumIdx < inputIdx, "-start_number 1 must precede -i");
+        Assert.Contains("-start_number 1 -framerate 480 -i", encodeArgs);
+        Assert.Contains($"{tmix.FilterExpression},select='not(mod(n\\,8))',setpts=N/(60*TB),scale=2560:1440:flags=lanczos", encodeArgs);
+        Assert.Contains("-an", encodeArgs);
+        Assert.Contains("-r 60", encodeArgs);
+        Assert.Contains("-frames:v 180", encodeArgs);
+
+        // 3. Single-pass concat + audio mux trimmed to [trimIn, trimOut]
+        var muxCmd = EncoderCommandBuilder.BuildConcatAndMuxCommand(
+            "ffmpeg.exe", "chunks.txt", "clip.mp4", SampleProbe, settings, enc, null, "out.mp4");
+        string muxArgs = string.Join(" ", muxCmd.Arguments);
+
+        Assert.Contains("-f concat -safe 0 -i chunks.txt", muxArgs);
+        Assert.Contains("-ss 2 -to 8 -i clip.mp4", muxArgs);
+        Assert.Contains("-map 0:v:0 -map 1:a?", muxArgs);
+        Assert.Contains("-c:v copy", muxArgs);
+        Assert.Contains("-shortest", muxArgs);
+    }
+
+    [Fact]
+    public void TrimPreviewCommand_PlacesSsBeforeInputAndPipesPng()
+    {
+        var pipeCmd = EncoderCommandBuilder.BuildThumbnailPipeCommand("ffmpeg.exe", "clip.mp4", TimeSpan.FromSeconds(4.5));
+        var args = pipeCmd.Arguments.ToList();
+
+        int ssIdx = args.IndexOf("-ss");
+        int iIdx = args.IndexOf("-i");
+        Assert.True(ssIdx >= 0 && iIdx >= 0 && ssIdx < iIdx, "Fast seek requires -ss before -i.");
+
+        string joined = string.Join(" ", args);
+        Assert.Contains("-frames:v 1", joined);
+        Assert.Contains("-f image2pipe -vcodec png -", joined);
+
+        var seekCmd = EncoderCommandBuilder.BuildThumbnailSeekCommand("ffmpeg.exe", "clip.mp4", TimeSpan.FromSeconds(4.5), "thumb.jpg");
+        var seekArgs = seekCmd.Arguments.ToList();
+        Assert.True(seekArgs.IndexOf("-ss") < seekArgs.IndexOf("-i"));
+    }
+
+    [Theory]
+    [InlineData("rife-v4.6", true)]
+    [InlineData("rife-v4.26", true)]
+    [InlineData("C:\\tools\\models\\rife-v4.15", true)]
+    [InlineData("rife-v4", true)]
+    [InlineData("rife-v3.1", false)]
+    [InlineData("rife-v2.3", false)]
+    [InlineData("rife-HD", false)]
+    [InlineData("rife-anime", false)]
+    [InlineData("", false)]
+    public void ToolLocator_ValidatesRifeV4OrNewerModels(string modelName, bool expectedValid)
+    {
+        Assert.Equal(expectedValid, ToolLocator.IsRifeV4OrNewerModel(modelName));
     }
 
     [Fact]
@@ -146,17 +252,19 @@ public sealed class EncoderCommandBuilderTests
             UpscaleTo1440p = true
         };
 
-        var seg = new ChunkSegment(1, 1, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), 180);
+        var seg = new ChunkSegment(1, 1, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), 180, ExactOutputFrames: 180);
         var enc = EncoderCommandBuilder.SelectEncoder(new[] { "h264_nvenc" }, VideoCodec.H264, QualityPreset.VisuallyLosslessCq14);
         var tmix = WeightCurveGenerator.Generate(8, WeightCurve.Gaussian, 1.0);
 
         var commands = new[]
         {
             EncoderCommandBuilder.BuildFfprobeCommand("ffprobe.exe", "clip.mp4"),
+            EncoderCommandBuilder.BuildThumbnailPipeCommand("ffmpeg.exe", "clip.mp4", TimeSpan.FromSeconds(2)),
             EncoderCommandBuilder.BuildThumbnailSeekCommand("ffmpeg.exe", "clip.mp4", TimeSpan.FromSeconds(2), "thumb.jpg"),
             EncoderCommandBuilder.BuildExtractChunkFramesCommand("ffmpeg.exe", "clip.mp4", seg, "in"),
             EncoderCommandBuilder.BuildRifeChunkCommand("rife-ncnn-vulkan.exe", "models/rife-v4.6", "in", "out", 1440),
-            EncoderCommandBuilder.BuildEncodeRifeChunkCommand("ffmpeg.exe", "out", 480.0, tmix, settings, enc, null, 1080, "seg.mp4"),
+            EncoderCommandBuilder.BuildEncodeRifeChunkCommand("ffmpeg.exe", "out", 480.0, tmix, settings, enc, null, 1080, "seg.mp4", 8, 180),
+            EncoderCommandBuilder.BuildConcatAndMuxCommand("ffmpeg.exe", "chunks.txt", "clip.mp4", SampleProbe, settings, enc, null, "out.mp4"),
             EncoderCommandBuilder.BuildInstantCopyTrimCommand("ffmpeg.exe", settings, "trim.mp4")
         };
 
@@ -169,10 +277,10 @@ public sealed class EncoderCommandBuilderTests
             Assert.True(psi.CreateNoWindow);
         }
 
-        // Verify 1440p upscale filter was applied in the RIFE chunk encode command
-        Assert.Contains("scale=-2:1440:flags=lanczos", string.Join(" ", commands[4].Arguments));
+        // Verify sharp 2560x1440 Lanczos upscale filter was applied in the RIFE chunk encode command
+        Assert.Contains("scale=2560:1440:flags=lanczos", string.Join(" ", commands[5].Arguments));
 
         // Verify Instant Copy uses -c copy
-        Assert.Contains("-c copy", string.Join(" ", commands[5].Arguments));
+        Assert.Contains("-c copy", string.Join(" ", commands[7].Arguments));
     }
 }

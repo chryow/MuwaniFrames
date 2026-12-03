@@ -106,9 +106,13 @@ public sealed record ChunkSegment(
     int TotalChunks,
     TimeSpan Start,
     TimeSpan Duration,
-    int EstimatedSourceFrames)
+    int EstimatedSourceFrames,
+    TimeSpan? ExtractionDurationOverride = null,
+    bool HasTailOverlap = false,
+    int ExactOutputFrames = 0)
 {
     public TimeSpan End => Start + Duration;
+    public TimeSpan ExtractionDuration => ExtractionDurationOverride ?? Duration;
 }
 
 public sealed record ChunkPlan(
@@ -203,9 +207,11 @@ public sealed record ToolEnvironmentStatus(
     public bool HasFfprobe => !string.IsNullOrWhiteSpace(FfprobePath);
     public bool HasRife => !string.IsNullOrWhiteSpace(RifePath);
     public bool HasRifeModel => !string.IsNullOrWhiteSpace(RifeModelPath);
+    public bool IsRifeV4Model => ToolLocator.IsRifeV4OrNewerModel(RifeModelName ?? RifeModelPath);
 
     public bool IsFfmpegReady => HasFfmpeg && HasFfprobe;
     public bool IsRifeReady => HasRife && HasRifeModel;
+    public bool IsRifeArbitraryFpsReady => IsRifeReady && IsRifeV4Model;
 
     public string FormatHardwareBadge()
     {
@@ -217,7 +223,11 @@ public sealed record ToolEnvironmentStatus(
             _ => IsFfmpegReady ? "CPU X264" : "FFMPEG MISSING"
         };
 
-        string rifeLabel = IsRifeReady ? "RIFE READY" : "RIFE MISSING";
+        string rifeLabel = IsRifeArbitraryFpsReady
+            ? "RIFE READY"
+            : IsRifeReady
+                ? "RIFE LEGACY (2X ONLY)"
+                : "RIFE MISSING";
         return $"[ ● {encLabel} · {rifeLabel} ]";
     }
 }
