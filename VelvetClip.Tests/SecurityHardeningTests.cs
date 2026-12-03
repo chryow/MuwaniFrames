@@ -123,7 +123,9 @@ public sealed class SecurityHardeningTests
 
         try
         {
-            string fakeBin = Path.Combine(untrustedNested, "velvet_custom_probe_tool");
+            string exeSuffix = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
+                System.Runtime.InteropServices.OSPlatform.Windows) ? ".exe" : string.Empty;
+            string fakeBin = Path.Combine(untrustedNested, "velvet_custom_probe_tool" + exeSuffix);
             File.WriteAllText(fakeBin, "stub");
 
             // Should NOT discover binaries buried in arbitrary nested directories
@@ -131,7 +133,7 @@ public sealed class SecurityHardeningTests
             Assert.Null(located);
 
             // SHOULD discover binaries placed directly in tools/
-            string allowedBin = Path.Combine(tempTools, "velvet_custom_probe_tool");
+            string allowedBin = Path.Combine(tempTools, "velvet_custom_probe_tool" + exeSuffix);
             File.WriteAllText(allowedBin, "stub");
             string? allowedLocated = ToolLocator.LocateBinary("velvet_custom_probe_tool", tempTools);
             Assert.Equal(Path.GetFullPath(allowedBin), allowedLocated);
