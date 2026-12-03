@@ -1,0 +1,1300 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Windows.Forms;
+using VelvetClip.Controls;
+using VelvetClip.Core.Engine;
+
+namespace VelvetClip;
+
+public sealed class MainForm : Form
+{
+    private readonly AppLogger _logger;
+    private readonly VideoPipelineEngine _engine;
+
+    private ToolEnvironmentStatus? _env;
+    private VideoProbeInfo? _probe;
+    private string? _lastOutputPath;
+    private Image? _previewImage;
+
+    private CancellationTokenSource? _renderCts;
+    private CancellationTokenSource? _setupCts;
+    private CancellationTokenSource? _thumbCts;
+    private readonly System.Windows.Forms.Timer _thumbDebounceTimer;
+    private TimeSpan _pendingThumbPosition;
+    private readonly string _thumbTempPath;
+    private bool _updatingTrimText;
+
+    // Header & Setup Strip
+    private readonly Panel _mastheadPanel;
+    private readonly Panel _hardwareBadgePanel;
+    private readonly Panel _setupStripPanel;
+    private readonly Label _setupStatusLabel;
+    private readonly InkButton _openToolsBtn;
+    private readonly InkButton _autoSetupBtn;
+    private readonly InkButton _recheckBtn;
+
+    // Drop Zone + Preview + Timeline
+    private readonly Panel _previewBox;
+    private readonly Label _clipTitleLabel;
+    private readonly Label _clipMetaLabel;
+    private readonly Label _pipelineNoticeLabel;
+    private readonly InkButton _loadClipBtn;
+    private readonly TextBox _inTimeBox;
+    private readonly TextBox _outTimeBox;
+    private readonly InkButton _resetTrimBtn;
+    private readonly Label _trimDurationLabel;
+    private readonly InkTimelineBar _timelineBar;
+
+    // Left Column: Fluidity Engine
+    private readonly InkOptionGroup _fluidityModeGroup;
+    private readonly InkOptionGroup _weightCurveGroup;
+    private readonly InkSlider _blurIntensitySlider;
+    private readonly InkOptionGroup _outputFpsGroup;
+
+    // Right Column: Output Quality
+    private readonly InkOptionGroup _qualityPresetGroup;
+    private readonly InkOptionGroup _codecGroup;
+    private readonly InkCheckBox _upscale1440Check;
+    private readonly Label _estimateLabel;
+
+    // Render Progress & Receipt Ledger
+    private readonly InkButton _renderBtn;
+    private readonly InkButton _cancelBtn;
+    private readonly InkProgressBar _progressBar;
+    private readonly Label _receiptLabel;
+    private readonly InkButton _openFolderBtn;
+
+    private static readonly string[] SupportedExtensions = { ".mp4", ".mkv", ".mov" };
+
+    public MainForm(AppLogger logger)
+    {
+        _logger = logger;
+        _engine = new VideoPipelineEngine(logger);
+        _thumbTempPath = Path.Combine(Path.GetTempPath(), $"velvetclip_thumb_{Environment.ProcessId}.jpg");
+
+        _thumbDebounceTimer = new System.Windows.Forms.Timer { Interval = 140 };
+        _thumbDebounceTimer.Tick += async (_, _) =>
+        {
+            _thumbDebounceTimer.Stop();
+            await LoadThumbnailFrameAsync(_pendingThumbPosition);
+        };
+
+        Text = "VelvetClip — Editorial GPU Frame-Blend & Master Utility";
+        ClientSize = new Size(760, 624);
+        MinimumSize = new Size(776, 662);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Theme.Paper;
+        ForeColor = Theme.Ink;
+        Font = Theme.MonoRegular;
+        DoubleBuffered = true;
+        AllowDrop = true;
+
+        DragEnter += OnFormDragEnter;
+        DragDrop += OnFormDragDrop;
+
+        // 1. MASTHEAD (#EFECE6, 1px #1A1A1A bottom rule)
+        _mastheadPanel = CreateBufferedPanel(Theme.Surface);
+        _mastheadPanel.Dock = DockStyle.Top;
+        _mastheadPanel.Height = 50;
+        _mastheadPanel.Paint += (_, e) =>
+        {
+            Theme.DrawHorizontalRule(e.Graphics, 0, _mastheadPanel.Width, _mastheadPanel.Height - 1, Theme.Ink);
+        };
+
+        var titleLbl = new Label
+        {
+            Text = "VELVETCLIP",
+            Font = Theme.MastheadTitleFont,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Surface,
+            AutoSize = true,
+            Location = new Point(16, 6)
+        };
+        var subtitleLbl = new Label
+        {
+            Text = "GPU FRAME-BLEND & MASTER UTILITY",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Surface,
+            AutoSize = true,
+            Location = new Point(17, 29)
+        };
+
+        _hardwareBadgePanel = CreateBufferedPanel(Theme.Surface);
+        _hardwareBadgePanel.Size = new Size(320, 26);
+        _hardwareBadgePanel.Location = new Point(424, 12);
+        _hardwareBadgePanel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _hardwareBadgePanel.Cursor = Cursors.Hand;
+        _hardwareBadgePanel.Paint += OnPaintHardwareBadge;
+
+        _mastheadPanel.Controls.Add(titleLbl);
+        _mastheadPanel.Controls.Add(subtitleLbl);
+        _mastheadPanel.Controls.Add(_hardwareBadgePanel);
+
+        // 2. DEPENDENCY CHECK & GUIDED SETUP STRIP
+        _setupStripPanel = CreateBufferedPanel(Theme.Surface);
+        _setupStripPanel.Dock = DockStyle.Top;
+        _setupStripPanel.Height = 34;
+        _setupStripPanel.Visible = false;
+        _hardwareBadgePanel.Click += (_, _) =>
+        {
+            _setupStripPanel.Visible = !_setupStripPanel.Visible;
+        };
+        _setupStripPanel.Paint += (_, e) =>
+        {
+            Theme.DrawHorizontalRule(e.Graphics, 0, _setupStripPanel.Width, _setupStripPanel.Height - 1, Theme.Rule);
+        };
+
+        _setupStatusLabel = new Label
+        {
+            Text = "CHECKING PORTABLE TOOLS...",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Surface,
+            Location = new Point(16, 9),
+            Size = new Size(410, 18),
+            AutoEllipsis = true
+        };
+
+        _openToolsBtn = new InkButton
+        {
+            Text = "OPEN TOOLS/",
+            Font = Theme.MonoSmall,
+            Size = new Size(92, 22),
+            Location = new Point(436, 6),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Variant = InkButtonVariant.Secondary
+        };
+        _openToolsBtn.Click += OnOpenToolsFolder;
+
+        _autoSetupBtn = new InkButton
+        {
+            Text = "AUTO-SETUP",
+            Font = Theme.MonoSmall,
+            Size = new Size(110, 22),
+            Location = new Point(534, 6),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Variant = InkButtonVariant.Primary
+        };
+        _autoSetupBtn.Click += OnAutoSetupTools;
+
+        _recheckBtn = new InkButton
+        {
+            Text = "RE-CHECK",
+            Font = Theme.MonoSmall,
+            Size = new Size(80, 22),
+            Location = new Point(650, 6),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Variant = InkButtonVariant.Secondary
+        };
+        _recheckBtn.Click += async (_, _) => await RefreshToolEnvironmentAsync();
+
+        _setupStripPanel.Controls.Add(_setupStatusLabel);
+        _setupStripPanel.Controls.Add(_openToolsBtn);
+        _setupStripPanel.Controls.Add(_autoSetupBtn);
+        _setupStripPanel.Controls.Add(_recheckBtn);
+
+        // 3. FOOTER (#EFECE6, 1px #1A1A1A top rule)
+        var footerPanel = CreateBufferedPanel(Theme.Surface);
+        footerPanel.Dock = DockStyle.Bottom;
+        footerPanel.Height = 28;
+        footerPanel.Paint += (_, e) =>
+        {
+            Theme.DrawHorizontalRule(e.Graphics, 0, footerPanel.Width, 0, Theme.Ink);
+        };
+
+        var footerLeft = new Label
+        {
+            Text = "LOCAL GPU PIPELINE — ZERO CLOUD UPLOADS",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Surface,
+            AutoSize = true,
+            Location = new Point(16, 7)
+        };
+        var footerRight = new Label
+        {
+            Text = "v1.0 // chryow",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Surface,
+            TextAlign = ContentAlignment.MiddleRight,
+            Size = new Size(140, 16),
+            Location = new Point(604, 6),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
+        };
+        footerPanel.Controls.Add(footerLeft);
+        footerPanel.Controls.Add(footerRight);
+
+        // 4. MAIN WORKSPACE CONTAINER
+        var workspace = CreateBufferedPanel(Theme.Paper);
+        workspace.Dock = DockStyle.Fill;
+
+        // --- SECTION A: DROP ZONE + LIVE FRAME PREVIEW & TRIM BAR ---
+        var clipSection = CreateBufferedPanel(Theme.Paper);
+        clipSection.Location = new Point(16, 10);
+        clipSection.Size = new Size(728, 140);
+        clipSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        clipSection.Paint += (_, e) =>
+        {
+            Theme.DrawHorizontalRule(e.Graphics, 0, clipSection.Width, clipSection.Height - 1, Theme.Rule);
+        };
+
+        _previewBox = CreateBufferedPanel(Theme.Surface);
+        _previewBox.Location = new Point(0, 0);
+        _previewBox.Size = new Size(150, 84);
+        _previewBox.Cursor = Cursors.Hand;
+        _previewBox.Paint += OnPaintPreviewBox;
+        _previewBox.Click += (_, _) => PromptLoadClip();
+
+        _clipTitleLabel = new Label
+        {
+            Text = "NO CLIP LOADED",
+            Font = Theme.MonoMediumBold,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Paper,
+            Location = new Point(162, 0),
+            Size = new Size(460, 20),
+            AutoEllipsis = true
+        };
+
+        _loadClipBtn = new InkButton
+        {
+            Text = "LOAD CLIP",
+            Size = new Size(96, 24),
+            Location = new Point(632, 0),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Variant = InkButtonVariant.Secondary
+        };
+        _loadClipBtn.Click += (_, _) => PromptLoadClip();
+
+        _clipMetaLabel = new Label
+        {
+            Text = "Drop .mp4, .mkv, or .mov clip anywhere — or click LOAD CLIP.",
+            Font = Theme.MonoRegular,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Paper,
+            Location = new Point(162, 22),
+            Size = new Size(464, 18),
+            AutoEllipsis = true
+        };
+
+        _pipelineNoticeLabel = new Label
+        {
+            Text = "3S CHUNKED SCRATCH PIPELINE · ZERO CMD WINDOWS",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Stamp,
+            BackColor = Theme.Paper,
+            Location = new Point(162, 41),
+            Size = new Size(566, 16),
+            AutoEllipsis = true
+        };
+
+        var inLbl = new Label
+        {
+            Text = "IN",
+            Font = Theme.MonoBold,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Paper,
+            AutoSize = true,
+            Location = new Point(162, 64)
+        };
+        _inTimeBox = CreateTimecodeBox(new Point(186, 61));
+        _inTimeBox.Leave += (_, _) => CommitTimecodeInputs(scrubIn: true);
+        _inTimeBox.KeyDown += (s, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                CommitTimecodeInputs(scrubIn: true);
+            }
+        };
+
+        var outLbl = new Label
+        {
+            Text = "OUT",
+            Font = Theme.MonoBold,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Paper,
+            AutoSize = true,
+            Location = new Point(284, 64)
+        };
+        _outTimeBox = CreateTimecodeBox(new Point(316, 61));
+        _outTimeBox.Leave += (_, _) => CommitTimecodeInputs(scrubIn: false);
+        _outTimeBox.KeyDown += (s, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                CommitTimecodeInputs(scrubIn: false);
+            }
+        };
+
+        _resetTrimBtn = new InkButton
+        {
+            Text = "FULL",
+            Font = Theme.MonoSmall,
+            Size = new Size(52, 21),
+            Location = new Point(414, 61),
+            Variant = InkButtonVariant.Secondary
+        };
+
+        _trimDurationLabel = new Label
+        {
+            Text = "SEL 00:00.000",
+            Font = Theme.MonoBold,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Paper,
+            TextAlign = ContentAlignment.MiddleRight,
+            Location = new Point(540, 62),
+            Size = new Size(188, 19),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
+        };
+
+        _timelineBar = new InkTimelineBar
+        {
+            Location = new Point(0, 92),
+            Size = new Size(728, 38),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        _timelineBar.TrimChanged += (_, _) =>
+        {
+            SyncTrimInputsFromBar();
+            UpdateDynamicEstimates();
+        };
+        _timelineBar.ScrubPreviewRequested += (_, pos) => RequestDebouncedThumbnail(pos);
+        _resetTrimBtn.Click += (_, _) =>
+        {
+            if (_probe is not null)
+            {
+                _timelineBar.SetTrimRange(TimeSpan.Zero, _probe.Duration, raiseEvents: true);
+                RequestDebouncedThumbnail(TimeSpan.Zero);
+            }
+        };
+
+        clipSection.Controls.AddRange(new Control[]
+        {
+            _previewBox, _clipTitleLabel, _loadClipBtn, _clipMetaLabel, _pipelineNoticeLabel,
+            inLbl, _inTimeBox, outLbl, _outTimeBox, _resetTrimBtn, _trimDurationLabel, _timelineBar
+        });
+
+        // --- SECTION B: 2-COLUMN CONTROLS GRID (1px #D4D0C8 center divider) ---
+        var controlsGrid = CreateBufferedPanel(Theme.Paper);
+        controlsGrid.Location = new Point(16, 158);
+        controlsGrid.Size = new Size(728, 250);
+        controlsGrid.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        controlsGrid.Paint += (_, e) =>
+        {
+            int midX = controlsGrid.Width / 2;
+            Theme.DrawVerticalRule(e.Graphics, midX, 2, controlsGrid.Height - 6, Theme.Rule);
+            Theme.DrawHorizontalRule(e.Graphics, 0, controlsGrid.Width, controlsGrid.Height - 1, Theme.Rule);
+        };
+
+        // LEFT COLUMN: FLUIDITY ENGINE
+        var leftHeader = new Label
+        {
+            Text = "FLUIDITY ENGINE",
+            Font = Theme.SectionHeaderFont,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Paper,
+            AutoSize = true,
+            Location = new Point(0, 0)
+        };
+
+        var modeCaption = CreateCaption("INTERPOLATION MODE", 0, 24);
+        _fluidityModeGroup = new InkOptionGroup
+        {
+            Vertical = true,
+            Location = new Point(0, 40),
+            Size = new Size(348, 92)
+        };
+        _fluidityModeGroup.SetItems(
+            "480FPS BLEND (8X)",
+            "240FPS BLEND (4X)",
+            "DIRECT BLEND",
+            "NO INTERPOLATION");
+        _fluidityModeGroup.SelectedIndexChanged += (_, _) =>
+        {
+            UpdateControlAvailability();
+            UpdateDynamicEstimates();
+        };
+
+        var curveCaption = CreateCaption("WEIGHT CURVE", 0, 138);
+        _weightCurveGroup = new InkOptionGroup
+        {
+            Vertical = false,
+            Location = new Point(0, 154),
+            Size = new Size(348, 24)
+        };
+        _weightCurveGroup.SetItems("VEGAS", "GAUSSIAN", "EQUAL");
+        _weightCurveGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
+
+        var blurCaption = CreateCaption("BLUR INTENSITY (0.50 – 1.50)", 0, 184);
+        _blurIntensitySlider = new InkSlider
+        {
+            Minimum = 0.5,
+            Maximum = 1.5,
+            Step = 0.05,
+            Value = 1.0,
+            Location = new Point(0, 198),
+            Size = new Size(192, 24)
+        };
+        _blurIntensitySlider.ValueChanged += (_, _) => UpdateDynamicEstimates();
+
+        var fpsCaption = CreateCaption("OUTPUT FPS", 204, 184);
+        _outputFpsGroup = new InkOptionGroup
+        {
+            Vertical = false,
+            Location = new Point(204, 199),
+            Size = new Size(144, 24)
+        };
+        _outputFpsGroup.SetItems("60", "120");
+        _outputFpsGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
+
+        controlsGrid.Controls.AddRange(new Control[]
+        {
+            leftHeader, modeCaption, _fluidityModeGroup,
+            curveCaption, _weightCurveGroup,
+            blurCaption, _blurIntensitySlider,
+            fpsCaption, _outputFpsGroup
+        });
+
+        // RIGHT COLUMN: OUTPUT QUALITY
+        int rx = 380;
+        var rightHeader = new Label
+        {
+            Text = "OUTPUT QUALITY",
+            Font = Theme.SectionHeaderFont,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Paper,
+            AutoSize = true,
+            Location = new Point(rx, 0)
+        };
+
+        var presetCaption = CreateCaption("EXPORT PROFILE", rx, 24);
+        _qualityPresetGroup = new InkOptionGroup
+        {
+            Vertical = true,
+            Location = new Point(rx, 40),
+            Size = new Size(348, 115)
+        };
+        _qualityPresetGroup.SetItems(
+            "VISUALLY LOSSLESS CQ14",
+            "TRUE LOSSLESS",
+            "DISCORD 9.5 MB",
+            "SHARE 25 MB",
+            "INSTANT COPY");
+        _qualityPresetGroup.SelectedIndexChanged += (_, _) =>
+        {
+            UpdateControlAvailability();
+            UpdateDynamicEstimates();
+        };
+
+        var codecCaption = CreateCaption("CODEC", rx, 161);
+        _codecGroup = new InkOptionGroup
+        {
+            Vertical = false,
+            Location = new Point(rx, 176),
+            Size = new Size(156, 24)
+        };
+        _codecGroup.SetItems("H.264", "HEVC");
+        _codecGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
+
+        _upscale1440Check = new InkCheckBox
+        {
+            Text = "1440p UPSCALE (YT VP9)",
+            Location = new Point(rx + 168, 177),
+            Size = new Size(180, 22)
+        };
+        _upscale1440Check.CheckedChanged += (_, _) => UpdateDynamicEstimates();
+
+        _estimateLabel = new Label
+        {
+            Text = "PROFILE: CQ14 · YUV420P · FASTSTART",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Paper,
+            Location = new Point(rx, 210),
+            Size = new Size(348, 26),
+            AutoEllipsis = true
+        };
+
+        controlsGrid.Controls.AddRange(new Control[]
+        {
+            rightHeader, presetCaption, _qualityPresetGroup,
+            codecCaption, _codecGroup, _upscale1440Check, _estimateLabel
+        });
+
+        // --- SECTION C: RENDER PROGRESS & OUTPUT RECEIPT LEDGER ---
+        var renderSection = CreateBufferedPanel(Theme.Paper);
+        renderSection.Location = new Point(16, 418);
+        renderSection.Size = new Size(728, 86);
+        renderSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+        _renderBtn = new InkButton
+        {
+            Text = "RENDER CLIP",
+            Variant = InkButtonVariant.Primary,
+            Location = new Point(0, 0),
+            Size = new Size(134, 30)
+        };
+        _renderBtn.Click += OnRenderClicked;
+
+        _cancelBtn = new InkButton
+        {
+            Text = "CANCEL",
+            Variant = InkButtonVariant.Stamp,
+            Location = new Point(142, 0),
+            Size = new Size(80, 30),
+            Enabled = false
+        };
+        _cancelBtn.Click += OnCancelClicked;
+
+        _progressBar = new InkProgressBar
+        {
+            Location = new Point(230, 0),
+            Size = new Size(498, 30),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+
+        var receiptPanel = CreateBufferedPanel(Theme.Surface);
+        receiptPanel.Location = new Point(0, 42);
+        receiptPanel.Size = new Size(728, 36);
+        receiptPanel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        receiptPanel.Paint += (_, e) =>
+        {
+            Theme.DrawSharpBorder(e.Graphics, receiptPanel.ClientRectangle, Theme.Rule);
+        };
+
+        _receiptLabel = new Label
+        {
+            Text = "RECEIPT LEDGER — LOAD A CLIP AND CLICK RENDER CLIP",
+            Font = Theme.MonoRegular,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Surface,
+            Location = new Point(10, 9),
+            Size = new Size(598, 18),
+            AutoEllipsis = true
+        };
+
+        _openFolderBtn = new InkButton
+        {
+            Text = "OPEN FOLDER",
+            Font = Theme.MonoSmall,
+            Variant = InkButtonVariant.Secondary,
+            Location = new Point(614, 6),
+            Size = new Size(106, 24),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Enabled = false
+        };
+        _openFolderBtn.Click += OnOpenOutputFolder;
+
+        receiptPanel.Controls.Add(_receiptLabel);
+        receiptPanel.Controls.Add(_openFolderBtn);
+
+        renderSection.Controls.AddRange(new Control[]
+        {
+            _renderBtn, _cancelBtn, _progressBar, receiptPanel
+        });
+
+        workspace.Controls.Add(clipSection);
+        workspace.Controls.Add(controlsGrid);
+        workspace.Controls.Add(renderSection);
+
+        Controls.Add(workspace);
+        Controls.Add(_setupStripPanel);
+        Controls.Add(_mastheadPanel);
+        Controls.Add(footerPanel);
+
+        UpdateControlAvailability();
+        UpdateDynamicEstimates();
+
+        Shown += async (_, _) => await RefreshToolEnvironmentAsync();
+        FormClosing += (_, _) => CleanupOnClose();
+    }
+
+    private static Panel CreateBufferedPanel(Color backColor)
+    {
+        var p = new DoubleBufferedPanel { BackColor = backColor };
+        return p;
+    }
+
+    private static Label CreateCaption(string text, int x, int y) => new()
+    {
+        Text = text,
+        Font = Theme.MonoSmall,
+        ForeColor = Theme.Graphite,
+        BackColor = Theme.Paper,
+        AutoSize = true,
+        Location = new Point(x, y)
+    };
+
+    private static TextBox CreateTimecodeBox(Point location) => new()
+    {
+        Text = "00:00.000",
+        Font = Theme.MonoRegular,
+        ForeColor = Theme.Ink,
+        BackColor = Theme.Surface,
+        BorderStyle = BorderStyle.FixedSingle,
+        Location = location,
+        Size = new Size(88, 21),
+        TextAlign = HorizontalAlignment.Center
+    };
+
+    private void OnPaintHardwareBadge(object? sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Theme.Surface);
+
+        string text = _env?.FormatHardwareBadge() ?? "[ ● SCANNING GPU & TOOLS... ]";
+        bool ready = _env is not null && _env.IsFfmpegReady && _env.IsRifeReady;
+
+        // Draw crisp vermilion or graphite bullet + monospace text right-aligned
+        var rect = _hardwareBadgePanel.ClientRectangle;
+        Theme.DrawSharpBorder(g, rect, ready ? Theme.Ink : Theme.Stamp);
+
+        // Split on ● to tint the live status dot in stamp accent #B84A39
+        int dotIdx = text.IndexOf('●');
+        if (dotIdx >= 0)
+        {
+            string before = text[..dotIdx];
+            string after = text[(dotIdx + 1)..];
+            var fullSize = TextRenderer.MeasureText(g, text, Theme.MonoBold);
+            int startX = Math.Max(6, rect.Width - fullSize.Width - 6);
+
+            var rBefore = new Rectangle(startX, 0, rect.Width - startX, rect.Height);
+            TextRenderer.DrawText(g, before, Theme.MonoBold, rBefore, Theme.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            int wBefore = TextRenderer.MeasureText(g, before, Theme.MonoBold, Size.Empty, TextFormatFlags.NoPadding).Width;
+
+            var rDot = new Rectangle(startX + wBefore, 0, 14, rect.Height);
+            TextRenderer.DrawText(g, "●", Theme.MonoBold, rDot, Theme.Stamp, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            int wDot = TextRenderer.MeasureText(g, "●", Theme.MonoBold, Size.Empty, TextFormatFlags.NoPadding).Width;
+
+            var rAfter = new Rectangle(startX + wBefore + wDot, 0, rect.Width - (startX + wBefore + wDot), rect.Height);
+            TextRenderer.DrawText(g, after, Theme.MonoBold, rAfter, Theme.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+        else
+        {
+            TextRenderer.DrawText(g, text, Theme.MonoBold, rect, Theme.Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    private void OnPaintPreviewBox(object? sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Theme.Surface);
+
+        if (_previewImage is not null)
+        {
+            // Letterboxed sharp fit inside 150x84 frame
+            double imgRatio = _previewImage.Width / (double)Math.Max(1, _previewImage.Height);
+            double boxRatio = _previewBox.Width / (double)Math.Max(1, _previewBox.Height);
+            int drawW, drawH;
+            if (imgRatio > boxRatio)
+            {
+                drawW = _previewBox.Width - 2;
+                drawH = Math.Max(1, (int)Math.Round(drawW / imgRatio));
+            }
+            else
+            {
+                drawH = _previewBox.Height - 2;
+                drawW = Math.Max(1, (int)Math.Round(drawH * imgRatio));
+            }
+            int x = (_previewBox.Width - drawW) / 2;
+            int y = (_previewBox.Height - drawH) / 2;
+            g.DrawImage(_previewImage, x, y, drawW, drawH);
+        }
+        else
+        {
+            TextRenderer.DrawText(
+                g,
+                "DROP CLIP\n.MP4 · .MKV · .MOV",
+                Theme.MonoSmall,
+                _previewBox.ClientRectangle,
+                Theme.Graphite,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        Theme.DrawSharpBorder(g, _previewBox.ClientRectangle, _probe is not null ? Theme.Ink : Theme.Rule);
+    }
+
+    private async Task RefreshToolEnvironmentAsync()
+    {
+        try
+        {
+            _env = await ToolLocator.InspectEnvironmentAsync();
+            _hardwareBadgePanel.Invalidate();
+
+            string ffmpegState = _env.IsFfmpegReady ? "[ READY ]" : "[ MISSING ]";
+            string rifeState = _env.IsRifeReady ? $"[ READY · {_env.RifeModelName} ]" : "[ MISSING ]";
+            _setupStatusLabel.Text = $"FFMPEG {ffmpegState}  ·  RIFE {rifeState}";
+            _setupStatusLabel.ForeColor = (_env.IsFfmpegReady && _env.IsRifeReady) ? Theme.Ink : Theme.Stamp;
+
+            // Show guided setup strip automatically when either binary is missing
+            bool anyMissing = !_env.IsFfmpegReady || !_env.IsRifeReady;
+            _setupStripPanel.Visible = anyMissing;
+            _autoSetupBtn.Enabled = anyMissing;
+            _autoSetupBtn.Text = anyMissing ? "AUTO-SETUP" : "ALL READY";
+
+            UpdateDynamicEstimates();
+            _logger.Info($"Environment scanned: FFMPEG={ffmpegState}, RIFE={rifeState}, Encoders=[{string.Join(", ", _env.AvailableEncoders)}]");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Tool environment scan failed.", ex);
+            _setupStatusLabel.Text = $"TOOL SCAN ERROR: {ex.Message}";
+            _setupStripPanel.Visible = true;
+        }
+    }
+
+    private void OnOpenToolsFolder(object? sender, EventArgs e)
+    {
+        string toolsDir = _env?.ToolsDirectory ?? ToolLocator.GetDefaultToolsDirectory();
+        Directory.CreateDirectory(toolsDir);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = toolsDir,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                DependencyDownloader.GetManualSetupInstructions(toolsDir) + $"\n\n({ex.Message})",
+                "VelvetClip — Tools Folder",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+    }
+
+    private async void OnAutoSetupTools(object? sender, EventArgs e)
+    {
+        if (_env is null || (_env.IsFfmpegReady && _env.IsRifeReady))
+        {
+            return;
+        }
+
+        _setupCts = new CancellationTokenSource();
+        _autoSetupBtn.Enabled = false;
+        _recheckBtn.Enabled = false;
+        _renderBtn.Enabled = false;
+        _cancelBtn.Enabled = true;
+
+        var progress = new Progress<string>(status =>
+        {
+            _setupStatusLabel.Text = status;
+            _progressBar.IsActive = true;
+            _progressBar.StatusText = status;
+        });
+
+        try
+        {
+            await DependencyDownloader.InstallMissingToolsAsync(_env, progress, _logger, _setupCts.Token);
+            _progressBar.ResetIdle("PORTABLE TOOLS INSTALLED — READY");
+            await RefreshToolEnvironmentAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            _setupStatusLabel.Text = "AUTO-SETUP CANCELED.";
+            _progressBar.ResetIdle("SETUP CANCELED");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Auto-setup failed.", ex);
+            _setupStatusLabel.Text = "AUTO-SETUP FAILED — USE OPEN TOOLS/ FOR MANUAL INSTALL";
+            _progressBar.ResetIdle("SETUP ERROR — SEE LOG");
+            MessageBox.Show(
+                $"Automated tool download failed:\n{ex.Message}\n\n" +
+                DependencyDownloader.GetManualSetupInstructions(_env.ToolsDirectory),
+                "VelvetClip — Guided Setup",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _setupCts?.Dispose();
+            _setupCts = null;
+            _recheckBtn.Enabled = true;
+            _renderBtn.Enabled = true;
+            _cancelBtn.Enabled = false;
+        }
+    }
+
+    private void OnFormDragEnter(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            files.Length > 0 &&
+            IsSupportedClip(files[0]))
+        {
+            e.Effect = DragDropEffects.Copy;
+        }
+        else
+        {
+            e.Effect = DragDropEffects.None;
+        }
+    }
+
+    private async void OnFormDragDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0 && IsSupportedClip(files[0]))
+        {
+            await LoadClipAsync(files[0]);
+        }
+    }
+
+    private static bool IsSupportedClip(string path)
+    {
+        string ext = Path.GetExtension(path);
+        return SupportedExtensions.Any(s => s.Equals(ext, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private async void PromptLoadClip()
+    {
+        using var ofd = new OpenFileDialog
+        {
+            Title = "Select Video Clip",
+            Filter = "Video Clips (*.mp4;*.mkv;*.mov)|*.mp4;*.mkv;*.mov|All Files (*.*)|*.*"
+        };
+
+        if (ofd.ShowDialog(this) == DialogResult.OK)
+        {
+            await LoadClipAsync(ofd.FileName);
+        }
+    }
+
+    private async Task LoadClipAsync(string filePath)
+    {
+        if (_env is null || !_env.IsFfmpegReady || string.IsNullOrWhiteSpace(_env.FfprobePath))
+        {
+            _setupStripPanel.Visible = true;
+            MessageBox.Show(
+                "FFmpeg / FFprobe is required to inspect and process clips.\nClick AUTO-SETUP or place ffmpeg.exe and ffprobe.exe inside tools/.",
+                "VelvetClip — FFmpeg Missing",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            _clipTitleLabel.Text = $"PROBING {Path.GetFileName(filePath)}...";
+            _probe = await _engine.ProbeAsync(_env.FfprobePath, filePath);
+
+            _clipTitleLabel.Text = Path.GetFileName(_probe.FilePath).ToUpperInvariant();
+            _clipMetaLabel.Text = _probe.FormatMetadataStrip();
+
+            _timelineBar.SetClipDuration(_probe.Duration);
+            SyncTrimInputsFromBar();
+            UpdateDynamicEstimates();
+            RequestDebouncedThumbnail(TimeSpan.Zero);
+
+            _progressBar.ResetIdle("CLIP LOADED — READY TO RENDER");
+            _logger.Info($"Loaded clip: {_probe.FilePath} ({_probe.FormatMetadataStrip()})");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error($"Failed to load clip {filePath}", ex);
+            _clipTitleLabel.Text = "LOAD FAILED";
+            _clipMetaLabel.Text = ex.Message;
+        }
+    }
+
+    private void SyncTrimInputsFromBar()
+    {
+        _updatingTrimText = true;
+        try
+        {
+            _inTimeBox.Text = VideoProbeInfo.FormatTimecodePrecise(_timelineBar.TrimIn);
+            _outTimeBox.Text = VideoProbeInfo.FormatTimecodePrecise(_timelineBar.TrimOut);
+            var trimmed = _timelineBar.TrimOut - _timelineBar.TrimIn;
+            _trimDurationLabel.Text = $"SEL {VideoProbeInfo.FormatTimecodePrecise(trimmed)}";
+        }
+        finally
+        {
+            _updatingTrimText = false;
+        }
+    }
+
+    private void CommitTimecodeInputs(bool scrubIn)
+    {
+        if (_updatingTrimText || _probe is null)
+        {
+            return;
+        }
+
+        if (ProgressParser.TryParseTimecodeInput(_inTimeBox.Text, out var parsedIn) &&
+            ProgressParser.TryParseTimecodeInput(_outTimeBox.Text, out var parsedOut))
+        {
+            _timelineBar.SetTrimRange(parsedIn, parsedOut, raiseEvents: true);
+            RequestDebouncedThumbnail(scrubIn ? _timelineBar.TrimIn : _timelineBar.TrimOut);
+        }
+        else
+        {
+            SyncTrimInputsFromBar();
+        }
+    }
+
+    private void RequestDebouncedThumbnail(TimeSpan position)
+    {
+        _pendingThumbPosition = position;
+        _thumbDebounceTimer.Stop();
+        _thumbDebounceTimer.Start();
+    }
+
+    private async Task LoadThumbnailFrameAsync(TimeSpan position)
+    {
+        if (_probe is null || _env?.FfmpegPath is null)
+        {
+            return;
+        }
+
+        _thumbCts?.Cancel();
+        _thumbCts?.Dispose();
+        _thumbCts = new CancellationTokenSource();
+        var token = _thumbCts.Token;
+
+        try
+        {
+            var imgPath = await _engine.ExtractThumbnailAsync(
+                _env.FfmpegPath,
+                _probe.FilePath,
+                position,
+                _thumbTempPath,
+                token);
+
+            if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(imgPath) || !File.Exists(imgPath))
+            {
+                return;
+            }
+
+            // Load image into memory so temp file is never locked
+            byte[] bytes = await File.ReadAllBytesAsync(imgPath, token);
+            using var ms = new MemoryStream(bytes);
+            var loaded = Image.FromStream(ms);
+
+            var old = _previewImage;
+            _previewImage = new Bitmap(loaded);
+            old?.Dispose();
+            loaded.Dispose();
+            _previewBox.Invalidate();
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected while scrubbing rapidly
+        }
+        catch
+        {
+            // Ignore transient seek failures
+        }
+    }
+
+    private FluidityMode SelectedFluidityMode => _fluidityModeGroup.SelectedIndex switch
+    {
+        0 => FluidityMode.Blend480Fps8x,
+        1 => FluidityMode.Blend240Fps4x,
+        2 => FluidityMode.DirectBlend,
+        _ => FluidityMode.NoInterpolation
+    };
+
+    private WeightCurve SelectedWeightCurve => _weightCurveGroup.SelectedIndex switch
+    {
+        0 => WeightCurve.Vegas,
+        1 => WeightCurve.Gaussian,
+        _ => WeightCurve.Equal
+    };
+
+    private int SelectedOutputFps => _outputFpsGroup.SelectedIndex == 1 ? 120 : 60;
+
+    private QualityPreset SelectedQualityPreset => _qualityPresetGroup.SelectedIndex switch
+    {
+        0 => QualityPreset.VisuallyLosslessCq14,
+        1 => QualityPreset.TrueLossless,
+        2 => QualityPreset.Discord9_5Mb,
+        3 => QualityPreset.Share25Mb,
+        _ => QualityPreset.InstantCopy
+    };
+
+    private VideoCodec SelectedCodec => _codecGroup.SelectedIndex == 1 ? VideoCodec.Hevc : VideoCodec.H264;
+
+    private void UpdateControlAvailability()
+    {
+        bool isInstantCopy = SelectedQualityPreset == QualityPreset.InstantCopy;
+        bool isCapped = SelectedQualityPreset is QualityPreset.Discord9_5Mb or QualityPreset.Share25Mb;
+        bool blendEnabled = !isInstantCopy && SelectedFluidityMode != FluidityMode.NoInterpolation;
+
+        _fluidityModeGroup.Enabled = !isInstantCopy;
+        _weightCurveGroup.Enabled = blendEnabled;
+        _blurIntensitySlider.Enabled = blendEnabled;
+        _outputFpsGroup.Enabled = !isInstantCopy && !isCapped;
+        _codecGroup.Enabled = !isInstantCopy;
+        _upscale1440Check.Enabled = !isInstantCopy && !isCapped;
+
+        if (isCapped && _outputFpsGroup.SelectedIndex != 0)
+        {
+            _outputFpsGroup.SelectedIndex = 0; // Discord/Share caps strictly enforce 60fps CFR
+        }
+    }
+
+    private void UpdateDynamicEstimates()
+    {
+        var preset = SelectedQualityPreset;
+        var mode = SelectedFluidityMode;
+        var available = _env?.AvailableEncoders ?? Array.Empty<string>();
+        var encoder = EncoderCommandBuilder.SelectEncoder(available, SelectedCodec, preset);
+
+        if (_probe is not null && _probe.IsHighFpsSource && mode is FluidityMode.Blend480Fps8x or FluidityMode.Blend240Fps4x && preset != QualityPreset.InstantCopy)
+        {
+            _pipelineNoticeLabel.Text = $"SMART SHORTCUT: SOURCE IS {_probe.FrameRate:0.#} FPS — SKIPPING RIFE, DIRECT TMIX ACTIVE";
+            _pipelineNoticeLabel.ForeColor = Theme.Stamp;
+        }
+        else if (preset == QualityPreset.InstantCopy)
+        {
+            _pipelineNoticeLabel.Text = "INSTANT STREAM-COPY TRIM · ZERO RE-ENCODE · LOSSLESS";
+            _pipelineNoticeLabel.ForeColor = Theme.Ink;
+        }
+        else
+        {
+            _pipelineNoticeLabel.Text = "3S CHUNKED SCRATCH PIPELINE · ZERO CMD WINDOWS · FULL CANCEL";
+            _pipelineNoticeLabel.ForeColor = Theme.Graphite;
+        }
+
+        if (preset == QualityPreset.InstantCopy)
+        {
+            _estimateLabel.Text = "EST: STREAM COPY (-c copy) · ORIGINAL CODEC & BITRATE";
+            _estimateLabel.ForeColor = Theme.Graphite;
+            return;
+        }
+
+        double? capMb = BitrateCalculator.GetTargetSizeMbForPreset(preset);
+        if (capMb.HasValue)
+        {
+            var dur = _probe is not null ? (_timelineBar.TrimOut - _timelineBar.TrimIn) : TimeSpan.FromSeconds(15);
+            int srcH = _probe?.Height ?? 1080;
+            bool hasAudio = _probe?.HasAudio ?? true;
+            var plan = BitrateCalculator.Calculate(capMb.Value, dur, srcH, hasAudio);
+            _estimateLabel.Text = $"EST: {plan.Summary}";
+            _estimateLabel.ForeColor = plan.ShouldDownscaleTo720p ? Theme.Stamp : Theme.Ink;
+            return;
+        }
+
+        if (preset == QualityPreset.TrueLossless)
+        {
+            string note = encoder.Kind == GpuEncoderKind.Nvenc
+                ? $"EST: {encoder.FfmpegEncoderName.ToUpperInvariant()} -tune lossless (.MP4)"
+                : "EST: FFV1 TRUE LOSSLESS FALLBACK (.MKV)";
+            _estimateLabel.Text = note;
+            _estimateLabel.ForeColor = Theme.Ink;
+            return;
+        }
+
+        string upscaleTag = _upscale1440Check.Checked ? " · 1440P UPSCALE" : string.Empty;
+        _estimateLabel.Text = $"EST: CQ14 {encoder.DisplayBadge} ({encoder.FfmpegEncoderName}) · {SelectedOutputFps}FPS{upscaleTag}";
+        _estimateLabel.ForeColor = Theme.Graphite;
+    }
+
+    private RenderSettings BuildRenderSettings()
+    {
+        var available = _env?.AvailableEncoders ?? Array.Empty<string>();
+        var encoder = EncoderCommandBuilder.SelectEncoder(available, SelectedCodec, SelectedQualityPreset);
+
+        var draft = new RenderSettings
+        {
+            InputPath = _probe!.FilePath,
+            OutputPath = string.Empty,
+            TrimStart = _timelineBar.TrimIn,
+            TrimEnd = _timelineBar.TrimOut,
+            FluidityMode = SelectedFluidityMode,
+            WeightCurve = SelectedWeightCurve,
+            BlurIntensity = _blurIntensitySlider.Value,
+            OutputFps = SelectedOutputFps,
+            QualityPreset = SelectedQualityPreset,
+            Codec = SelectedCodec,
+            UpscaleTo1440p = _upscale1440Check.Checked
+        };
+
+        string outPath = EncoderCommandBuilder.BuildDefaultOutputPath(_probe.FilePath, draft, encoder);
+        return draft with { OutputPath = outPath };
+    }
+
+    private async void OnRenderClicked(object? sender, EventArgs e)
+    {
+        if (_probe is null)
+        {
+            PromptLoadClip();
+            return;
+        }
+
+        if (_env is null || !_env.IsFfmpegReady)
+        {
+            _setupStripPanel.Visible = true;
+            MessageBox.Show(
+                "FFmpeg is missing. Click AUTO-SETUP or drop ffmpeg.exe & ffprobe.exe into tools/.",
+                "VelvetClip — Missing FFmpeg",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        var settings = BuildRenderSettings();
+        var plan = ChunkPlanner.Plan(_probe, settings);
+        if (settings.QualityPreset != QualityPreset.InstantCopy && plan.RequiresRife && !_env.IsRifeReady)
+        {
+            _setupStripPanel.Visible = true;
+            MessageBox.Show(
+                "rife-ncnn-vulkan.exe or its rife-v4.6 model folder is missing.\nClick AUTO-SETUP or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
+                "VelvetClip — Missing RIFE",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        SetRenderingState(true);
+        _renderCts = new CancellationTokenSource();
+        var progress = new Progress<RenderProgress>(p =>
+        {
+            _progressBar.IsActive = true;
+            _progressBar.Percent = p.Percent;
+            _progressBar.StatusText = p.FormatStatusLine();
+        });
+
+        try
+        {
+            var receipt = await _engine.RenderAsync(_probe, settings, _env, progress, _renderCts.Token);
+            _lastOutputPath = receipt.OutputPath;
+            _progressBar.IsActive = false;
+            _progressBar.Percent = 100;
+            _progressBar.StatusText = $"DONE IN {receipt.Elapsed.TotalSeconds:0.0}S — MASTER WRITTEN";
+
+            _receiptLabel.Text = receipt.FormatReceiptLine();
+            _receiptLabel.ForeColor = Theme.Ink;
+            _openFolderBtn.Enabled = true;
+            _logger.Info($"Render complete: {receipt.FormatReceiptLine()} ({receipt.OutputPath})");
+        }
+        catch (OperationCanceledException)
+        {
+            _progressBar.ResetIdle("RENDER CANCELED — TEMP FILES WIPED");
+            _receiptLabel.Text = "RECEIPT LEDGER — LAST JOB CANCELED CLEANLY";
+            _receiptLabel.ForeColor = Theme.Stamp;
+            _logger.Warn("Render canceled by user.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Render failed.", ex);
+            _progressBar.ResetIdle("RENDER FAILED — SEE VELVETCLIP.LOG");
+            _receiptLabel.Text = $"ERROR: {ex.Message}";
+            _receiptLabel.ForeColor = Theme.Stamp;
+            MessageBox.Show(ex.Message, "VelvetClip — Render Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _renderCts?.Dispose();
+            _renderCts = null;
+            SetRenderingState(false);
+        }
+    }
+
+    private void OnCancelClicked(object? sender, EventArgs e)
+    {
+        _renderCts?.Cancel();
+        _setupCts?.Cancel();
+        _cancelBtn.Enabled = false;
+        _progressBar.StatusText = "CANCELING PROCESS TREE & WIPING SCRATCH...";
+    }
+
+    private void SetRenderingState(bool isRendering)
+    {
+        _renderBtn.Enabled = !isRendering;
+        _cancelBtn.Enabled = isRendering;
+        _loadClipBtn.Enabled = !isRendering;
+        _timelineBar.Enabled = !isRendering;
+        _inTimeBox.Enabled = !isRendering;
+        _outTimeBox.Enabled = !isRendering;
+        _resetTrimBtn.Enabled = !isRendering;
+        _qualityPresetGroup.Enabled = !isRendering;
+
+        if (isRendering)
+        {
+            _fluidityModeGroup.Enabled = false;
+            _weightCurveGroup.Enabled = false;
+            _blurIntensitySlider.Enabled = false;
+            _outputFpsGroup.Enabled = false;
+            _codecGroup.Enabled = false;
+            _upscale1440Check.Enabled = false;
+        }
+        else
+        {
+            UpdateControlAvailability();
+        }
+    }
+
+    private void OnOpenOutputFolder(object? sender, EventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_lastOutputPath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(_lastOutputPath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"/select,\"{_lastOutputPath}\"",
+                    UseShellExecute = true
+                });
+            }
+            else
+            {
+                string? dir = Path.GetDirectoryName(_lastOutputPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Could not open output folder: {ex.Message}");
+        }
+    }
+
+    private void CleanupOnClose()
+    {
+        _renderCts?.Cancel();
+        _setupCts?.Cancel();
+        _thumbCts?.Cancel();
+        _thumbDebounceTimer.Stop();
+        _thumbDebounceTimer.Dispose();
+        _previewImage?.Dispose();
+
+        try
+        {
+            if (File.Exists(_thumbTempPath))
+            {
+                File.Delete(_thumbTempPath);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup failure
+        }
+    }
+
+    private sealed class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer,
+                true);
+        }
+    }
+}

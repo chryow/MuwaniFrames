@@ -1,0 +1,483 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace VelvetClip.Core.Engine;
+
+/// <summary>
+/// Orchestrates probing, single-frame thumbnail seeking, chunked RIFE + tmix frame-blending,
+/// 240fps+ direct tmix shortcuts, Discord/Share bitrate caps, and instant lossless trimming.
+/// </summary>
+public sealed class VideoPipelineEngine
+{
+    private readonly AppLogger _logger;
+
+    public VideoPipelineEngine(AppLogger logger)
+    {
+        _logger = logger;
+    }
+
+    public async Task<VideoProbeInfo> ProbeAsync(
+        string ffprobePath,
+        string inputPath,
+        CancellationToken cancellationToken = default)
+    {
+        var spec = EncoderCommandBuilder.BuildFfprobeCommand(ffprobePath, inputPath);
+        _logger.Info($"Probing clip: {spec.ToCommandLineString()}");
+
+        var res = await ProcessRunner.RunBufferedAsync(spec, cancellationToken).ConfigureAwait(false);
+        if (res.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"ffprobe failed (exit {res.ExitCode}): {res.StdErr.Trim()}");
+        }
+
+        long? size = File.Exists(inputPath) ? new FileInfo(inputPath).Length : null;
+        return FfprobeParser.Parse(res.StdOut, inputPath, size);
+    }
+
+    public async Task<string?> ExtractThumbnailAsync(
+        string ffmpegPath,
+        string inputPath,
+        TimeSpan position,
+        string outputImagePath,
+        CancellationToken cancellationToken = default)
+    {
+        var spec = EncoderCommandBuilder.BuildThumbnailSeekCommand(ffmpegPath, inputPath, position, outputImagePath);
+        var res = await ProcessRunner.RunBufferedAsync(spec, cancellationToken).ConfigureAwait(false);
+        return res.ExitCode == 0 && File.Exists(outputImagePath) ? outputImagePath : null;
+    }
+
+    public async Task<RenderReceipt> RenderAsync(
+        VideoProbeInfo probe,
+        RenderSettings settings,
+        ToolEnvironmentStatus env,
+        IProgress<RenderProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!env.IsFfmpegReady || string.IsNullOrWhiteSpace(env.FfmpegPath))
+        {
+            throw new InvalidOperationException("FFmpeg is missing. Place ffmpeg.exe and ffprobe.exe in tools/ or run Auto-Setup.");
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        var encoder = EncoderCommandBuilder.SelectEncoder(env.AvailableEncoders, settings.Codec, settings.QualityPreset);
+        string outputPath = string.IsNullOrWhiteSpace(settings.OutputPath)
+            ? EncoderCommandBuilder.BuildDefaultOutputPath(settings.InputPath, settings, encoder)
+            : settings.OutputPath;
+
+        // Mode 3A: Instant Copy Trim (Zero re-encode)
+        if (settings.QualityPreset == QualityPreset.InstantCopy)
+        {
+            _logger.Info($"Starting Instant Copy trim: {settings.InputPath} -> {outputPath}");
+            progress?.Report(new RenderProgress(5, "INSTANT STREAM COPY", 0, 0, null));
+
+            var copySpec = EncoderCommandBuilder.BuildInstantCopyTrimCommand(env.FfmpegPath, settings, outputPath);
+            await RunFfmpegWithProgressAsync(
+                copySpec,
+                settings.TrimmedDuration,
+                "INSTANT COPY",
+                chunkIdx: 0,
+                totalChunks: 0,
+                basePercent: 0,
+                spanPercent: 100,
+                stopwatch,
+                progress,
+                cancellationToken).ConfigureAwait(false);
+
+            stopwatch.Stop();
+            return BuildReceipt(probe, outputPath, "INSTANT COPY", "STREAM", stopwatch.Elapsed, false, false);
+        }
+
+        // Compute optional Discord/Share bitrate plan
+        double? capMb = BitrateCalculator.GetTargetSizeMbForPreset(settings.QualityPreset);
+        BitratePlan? bitratePlan = capMb.HasValue
+            ? BitrateCalculator.Calculate(capMb.Value, settings.TrimmedDuration, probe.Height, probe.HasAudio)
+            : null;
+
+        // Plan chunks and check 240fps+ shortcut
+        var plan = ChunkPlanner.Plan(probe, settings);
+        TmixFilterSpec? tmixSpec = settings.FluidityMode == FluidityMode.NoInterpolation
+            ? null
+            : WeightCurveGenerator.Generate(plan.BlendFactor, settings.WeightCurve, settings.BlurIntensity);
+
+        string profileBadge = settings.QualityPreset switch
+        {
+            QualityPreset.VisuallyLosslessCq14 => "CQ14",
+            QualityPreset.TrueLossless => "LOSSLESS",
+            QualityPreset.Discord9_5Mb => bitratePlan?.ShouldDownscaleTo720p == true ? "9.5MB 720P" : "9.5MB",
+            QualityPreset.Share25Mb => "25MB",
+            _ => "COPY"
+        };
+
+        // Direct single-pass FFmpeg path (NoInterpolation, DirectBlend, or >=240fps RIFE shortcut)
+        if (!plan.RequiresRife)
+        {
+            string stage = plan.SkipRifeShortcut
+                ? $"DIRECT TMIX ({probe.FrameRate:0}FPS) -> {encoder.DisplayBadge}"
+                : tmixSpec is not null
+                    ? $"TMIX -> {encoder.DisplayBadge}"
+                    : $"TRIM -> {encoder.DisplayBadge}";
+
+            if (plan.SkipRifeShortcut)
+            {
+                _logger.Info(plan.ShortcutReason!);
+            }
+
+            var directSpec = EncoderCommandBuilder.BuildDirectRenderCommand(
+                env.FfmpegPath,
+                probe,
+                settings,
+                tmixSpec,
+                encoder,
+                bitratePlan,
+                outputPath);
+
+            _logger.Info($"Direct render command: {directSpec.ToCommandLineString()}");
+
+            await RunFfmpegWithProgressAsync(
+                directSpec,
+                settings.TrimmedDuration,
+                stage,
+                chunkIdx: 1,
+                totalChunks: 1,
+                basePercent: 0,
+                spanPercent: 100,
+                stopwatch,
+                progress,
+                cancellationToken).ConfigureAwait(false);
+
+            stopwatch.Stop();
+            return BuildReceipt(
+                probe,
+                outputPath,
+                profileBadge,
+                encoder.DisplayBadge,
+                stopwatch.Elapsed,
+                plan.SkipRifeShortcut,
+                bitratePlan?.ShouldDownscaleTo720p == true);
+        }
+
+        // Mode 1: Chunked RIFE + Weighted tmix Frame Blend -> 60/120fps
+        if (!env.IsRifeReady || string.IsNullOrWhiteSpace(env.RifePath) || string.IsNullOrWhiteSpace(env.RifeModelPath))
+        {
+            throw new InvalidOperationException(
+                "rife-ncnn-vulkan.exe or RIFE model folder is missing. Run Auto-Setup or switch to Direct Blend / No Interpolation.");
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"velvetclip_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        var renderedChunkPaths = new List<string>();
+
+        try
+        {
+            int totalChunks = plan.Segments.Count;
+            double perChunkSpan = 94.0 / totalChunks; // Reserve final 6% for concat & audio mux
+
+            for (int i = 0; i < totalChunks; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var seg = plan.Segments[i];
+                double chunkBase = i * perChunkSpan;
+
+                string chunkWorkDir = Path.Combine(tempRoot, $"chunk_{seg.Index:000}");
+                string rawFramesDir = Path.Combine(chunkWorkDir, "in");
+                string rifeFramesDir = Path.Combine(chunkWorkDir, "out");
+                Directory.CreateDirectory(rawFramesDir);
+                Directory.CreateDirectory(rifeFramesDir);
+
+                string chunkVideoPath = Path.Combine(tempRoot, $"seg_{seg.Index:000}{encoder.ContainerExtension}");
+
+                try
+                {
+                    // Step A: Extract source PNG frames for this 3-second chunk (10% of chunk slice)
+                    progress?.Report(new RenderProgress(
+                        chunkBase,
+                        $"EXTRACTING -> RIFE {plan.RifeMultiplier}X",
+                        seg.Index,
+                        totalChunks,
+                        ProgressParser.EstimateEta(chunkBase / 100.0, stopwatch.Elapsed)));
+
+                    var extractSpec = EncoderCommandBuilder.BuildExtractChunkFramesCommand(
+                        env.FfmpegPath, settings.InputPath, seg, rawFramesDir);
+
+                    var extractRes = await ProcessRunner.RunBufferedAsync(extractSpec, cancellationToken).ConfigureAwait(false);
+                    if (extractRes.ExitCode != 0)
+                    {
+                        throw new InvalidOperationException($"Frame extraction failed on chunk {seg.Index}: {extractRes.StdErr.Trim()}");
+                    }
+
+                    int actualExtracted = Directory.EnumerateFiles(rawFramesDir, "*.png").Count();
+                    if (actualExtracted < 2)
+                    {
+                        throw new InvalidOperationException($"Chunk {seg.Index} produced fewer than 2 frames ({actualExtracted}).");
+                    }
+
+                    int targetInterpolatedFrames = actualExtracted * plan.RifeMultiplier;
+
+                    // Step B: Run rife-ncnn-vulkan on chunk (60% of chunk slice)
+                    double rifeStartPct = chunkBase + perChunkSpan * 0.12;
+                    double rifeSpanPct = perChunkSpan * 0.60;
+
+                    var rifeSpec = EncoderCommandBuilder.BuildRifeChunkCommand(
+                        env.RifePath,
+                        env.RifeModelPath,
+                        rawFramesDir,
+                        rifeFramesDir,
+                        targetInterpolatedFrames);
+
+                    _logger.Info($"Chunk {seg.Index}/{totalChunks} RIFE: {rifeSpec.ToCommandLineString()}");
+
+                    await RunRifeWithDirectoryPollingAsync(
+                        rifeSpec,
+                        rifeFramesDir,
+                        targetInterpolatedFrames,
+                        seg.Index,
+                        totalChunks,
+                        plan.RifeMultiplier,
+                        encoder.DisplayBadge,
+                        rifeStartPct,
+                        rifeSpanPct,
+                        stopwatch,
+                        progress,
+                        cancellationToken).ConfigureAwait(false);
+
+                    // Wipe source PNGs immediately before FFmpeg encode to further reduce peak SSD usage
+                    TryDeleteDirectory(rawFramesDir);
+
+                    // Step C: Blend via FFmpeg tmix and encode chunk (28% of chunk slice)
+                    double actualChunkSourceFps = actualExtracted / Math.Max(0.1, seg.Duration.TotalSeconds);
+                    double interpolatedFps = actualChunkSourceFps * plan.RifeMultiplier;
+
+                    var encodeSpec = EncoderCommandBuilder.BuildEncodeRifeChunkCommand(
+                        env.FfmpegPath,
+                        rifeFramesDir,
+                        interpolatedFps,
+                        tmixSpec!,
+                        settings,
+                        encoder,
+                        bitratePlan,
+                        probe.Height,
+                        chunkVideoPath);
+
+                    _logger.Info($"Chunk {seg.Index}/{totalChunks} Encode: {encodeSpec.ToCommandLineString()}");
+
+                    await RunFfmpegWithProgressAsync(
+                        encodeSpec,
+                        seg.Duration,
+                        $"RIFE {plan.RifeMultiplier}X -> TMIX -> {encoder.DisplayBadge}",
+                        seg.Index,
+                        totalChunks,
+                        chunkBase + perChunkSpan * 0.72,
+                        perChunkSpan * 0.28,
+                        stopwatch,
+                        progress,
+                        cancellationToken).ConfigureAwait(false);
+
+                    renderedChunkPaths.Add(chunkVideoPath);
+                }
+                finally
+                {
+                    // Immediately delete chunk scratch PNG folders to cap SSD usage under ~1-2 GB
+                    TryDeleteDirectory(chunkWorkDir);
+                }
+            }
+
+            // Step D: Concatenate chunks & mux synced trimmed original audio
+            progress?.Report(new RenderProgress(
+                95,
+                "MUXING AUDIO & FINALIZING",
+                totalChunks,
+                totalChunks,
+                ProgressParser.EstimateEta(0.95, stopwatch.Elapsed)));
+
+            string concatListPath = Path.Combine(tempRoot, "concat.txt");
+            var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'");
+            await File.WriteAllLinesAsync(concatListPath, concatLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+            var muxSpec = EncoderCommandBuilder.BuildConcatAndMuxCommand(
+                env.FfmpegPath,
+                concatListPath,
+                settings.InputPath,
+                probe,
+                settings,
+                encoder,
+                bitratePlan,
+                outputPath);
+
+            _logger.Info($"Final mux command: {muxSpec.ToCommandLineString()}");
+            var muxRes = await ProcessRunner.RunBufferedAsync(muxSpec, cancellationToken).ConfigureAwait(false);
+            if (muxRes.ExitCode != 0)
+            {
+                throw new InvalidOperationException($"Final concat/mux failed: {muxRes.StdErr.Trim()}");
+            }
+
+            progress?.Report(new RenderProgress(100, "COMPLETE", totalChunks, totalChunks, TimeSpan.Zero));
+            stopwatch.Stop();
+
+            return BuildReceipt(
+                probe,
+                outputPath,
+                profileBadge,
+                encoder.DisplayBadge,
+                stopwatch.Elapsed,
+                usedDirectShortcut: false,
+                downscaledTo720p: bitratePlan?.ShouldDownscaleTo720p == true);
+        }
+        finally
+        {
+            // Always wipe entire temporary folder on completion, error, or cancellation
+            TryDeleteDirectory(tempRoot);
+        }
+    }
+
+    private async Task RunRifeWithDirectoryPollingAsync(
+        ProcessCommandSpec rifeSpec,
+        string outputFramesDir,
+        int targetFrameCount,
+        int chunkIdx,
+        int totalChunks,
+        int multiplier,
+        string encoderBadge,
+        double basePercent,
+        double spanPercent,
+        Stopwatch stopwatch,
+        IProgress<RenderProgress>? progress,
+        CancellationToken ct)
+    {
+        var stderr = new StringBuilder();
+        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        Task pollTask = Task.Run(async () =>
+        {
+            while (!pollCts.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    int produced = Directory.Exists(outputFramesDir)
+                        ? Directory.EnumerateFiles(outputFramesDir, "*.png").Count()
+                        : 0;
+                    double frac = Math.Clamp(produced / (double)Math.Max(1, targetFrameCount), 0.0, 1.0);
+                    double totalPct = basePercent + frac * spanPercent;
+                    progress?.Report(new RenderProgress(
+                        totalPct,
+                        $"RIFE {multiplier}X -> TMIX -> {encoderBadge}",
+                        chunkIdx,
+                        totalChunks,
+                        ProgressParser.EstimateEta(totalPct / 100.0, stopwatch.Elapsed)));
+
+                    await Task.Delay(250, pollCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Ignore transient directory enumeration glitches
+                }
+            }
+        }, pollCts.Token);
+
+        int exitCode;
+        try
+        {
+            exitCode = await ProcessRunner.RunStreamingAsync(
+                rifeSpec,
+                onStdErr: line => stderr.AppendLine(line),
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            pollCts.Cancel();
+            try { await pollTask.ConfigureAwait(false); } catch { /* ignore */ }
+        }
+
+        if (exitCode != 0)
+        {
+            throw new InvalidOperationException($"rife-ncnn-vulkan exited with code {exitCode}: {stderr.ToString().Trim()}");
+        }
+    }
+
+    private async Task RunFfmpegWithProgressAsync(
+        ProcessCommandSpec spec,
+        TimeSpan expectedDuration,
+        string stageLabel,
+        int chunkIdx,
+        int totalChunks,
+        double basePercent,
+        double spanPercent,
+        Stopwatch stopwatch,
+        IProgress<RenderProgress>? progress,
+        CancellationToken ct)
+    {
+        var stderr = new StringBuilder();
+        double expectedSec = Math.Max(0.1, expectedDuration.TotalSeconds);
+
+        void HandleLine(string line)
+        {
+            var outTime = ProgressParser.TryParseFfmpegProgressLine(line);
+            if (outTime.HasValue)
+            {
+                double frac = Math.Clamp(outTime.Value.TotalSeconds / expectedSec, 0.0, 1.0);
+                double totalPct = basePercent + frac * spanPercent;
+                progress?.Report(new RenderProgress(
+                    totalPct,
+                    stageLabel,
+                    chunkIdx,
+                    totalChunks,
+                    ProgressParser.EstimateEta(totalPct / 100.0, stopwatch.Elapsed)));
+            }
+        }
+
+        int exitCode = await ProcessRunner.RunStreamingAsync(
+            spec,
+            onStdOut: HandleLine,
+            onStdErr: line =>
+            {
+                stderr.AppendLine(line);
+                HandleLine(line);
+            },
+            cancellationToken: ct).ConfigureAwait(false);
+
+        if (exitCode != 0)
+        {
+            throw new InvalidOperationException($"FFmpeg failed (exit {exitCode}): {stderr.ToString().Trim()}");
+        }
+    }
+
+    private static RenderReceipt BuildReceipt(
+        VideoProbeInfo probe,
+        string outputPath,
+        string profileBadge,
+        string encoderBadge,
+        TimeSpan elapsed,
+        bool usedDirectShortcut,
+        bool downscaledTo720p)
+    {
+        long outputSize = File.Exists(outputPath) ? new FileInfo(outputPath).Length : 0;
+        return new RenderReceipt(
+            OutputPath: outputPath,
+            InputSizeBytes: probe.FileSizeBytes,
+            OutputSizeBytes: outputSize,
+            ProfileBadge: profileBadge,
+            EncoderBadge: encoderBadge,
+            Elapsed: elapsed,
+            UsedDirectShortcut: usedDirectShortcut,
+            DownscaledTo720p: downscaledTo720p);
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup
+        }
+    }
+}
