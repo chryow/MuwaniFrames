@@ -138,21 +138,44 @@ public static class EncoderCommandBuilder
         string framesDir)
     {
         string outPattern = Path.Combine(framesDir, "%08d.png");
-        return new ProcessCommandSpec(
-            ffmpegPath,
-            new[]
+        var args = new List<string>
+        {
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-ss", FormatSeconds(segment.Start.TotalSeconds),
+            "-i", inputPath,
+            "-t", FormatSeconds(segment.ExtractionDuration.TotalSeconds)
+        };
+
+        if (segment.ExtractionFps > 0)
+        {
+            // Lock VFR / 59.94fps / dropped-frame sources to exact wall-clock CFR before RIFE
+            // so every chunk's video duration stays 100% locked to the original audio timeline.
+            args.Add("-vf");
+            args.Add($"fps={segment.ExtractionFps}");
+            args.Add("-fps_mode");
+            args.Add("cfr");
+            if (segment.ExactExtractionFrames > 0)
             {
-                "-hide_banner",
-                "-loglevel", "error",
-                "-y",
-                "-ss", FormatSeconds(segment.Start.TotalSeconds),
-                "-t", FormatSeconds(segment.ExtractionDuration.TotalSeconds),
-                "-i", inputPath,
-                "-fps_mode", "passthrough",
-                "-c:v", "png",
-                "-compression_level", "1",
-                outPattern
-            });
+                args.Add("-frames:v");
+                args.Add(segment.ExactExtractionFrames.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        else
+        {
+            args.Add("-fps_mode");
+            args.Add("passthrough");
+        }
+
+        args.AddRange(new[]
+        {
+            "-c:v", "png",
+            "-compression_level", "1",
+            outPattern
+        });
+
+        return new ProcessCommandSpec(ffmpegPath, args);
     }
 
     /// <summary>
@@ -324,6 +347,7 @@ public static class EncoderCommandBuilder
         else if (effectiveSegments.Count == 1)
         {
             var single = effectiveSegments[0];
+            int audioKbps = bitratePlan?.AudioBitrateKbps ?? 320;
             args.Add("-ss");
             args.Add(FormatSeconds(single.StartSeconds));
             args.Add("-to");
@@ -336,7 +360,12 @@ public static class EncoderCommandBuilder
             args.Add("1:a?");
             args.Add("-c:v");
             args.Add("copy");
-            AppendAudioArgs(args, probe, encoder.ContainerExtension, bitratePlan);
+            args.Add("-af");
+            args.Add("asetpts=PTS-STARTPTS");
+            args.Add("-c:a");
+            args.Add("aac");
+            args.Add("-b:a");
+            args.Add($"{audioKbps}k");
             args.Add("-shortest");
         }
         else

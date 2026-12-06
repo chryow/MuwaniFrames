@@ -170,13 +170,17 @@ public sealed class EncoderCommandBuilderTests
         Assert.True(firstChunk.HasTailOverlap);
         Assert.Equal(180, firstChunk.ExactOutputFrames);
 
-        // 1. Frame extraction: FFmpeg 8/9 compatible -fps_mode passthrough + fast PNG compression + 1-frame overlap
+        // 1. Frame extraction: VFR-immune locked CFR + fast PNG compression + 1-frame overlap
         var extractCmd = EncoderCommandBuilder.BuildExtractChunkFramesCommand("ffmpeg.exe", "clip.mp4", firstChunk, "in_dir");
         string extractArgs = string.Join(" ", extractCmd.Arguments);
-        Assert.Contains("-fps_mode passthrough", extractArgs);
+        Assert.Contains("-vf fps=60 -fps_mode cfr -frames:v 181", extractArgs);
         Assert.DoesNotContain("-vsync", extractArgs);
         Assert.Contains("-c:v png -compression_level 1", extractArgs);
         Assert.Contains($"-t {EncoderCommandBuilder.FormatSeconds(firstChunk.ExtractionDuration.TotalSeconds)}", extractArgs);
+
+        // Exact RIFE interval math: (181 - 1) * 8 + 1 = 1441 frames (zero speed stretch)
+        Assert.Equal(1441, VideoPipelineEngine.ComputeExactRifeFrameCount(181, 8));
+        Assert.Equal(1193, VideoPipelineEngine.ComputeExactRifeFrameCount(150, 8));
 
         // 2. RIFE re-assembly: -start_number 1, tmix + select + setpts decimation, 2560x1440 Lanczos upscale, -an, -frames:v 180
         var enc = EncoderCommandBuilder.SelectEncoder(new[] { "h264_nvenc" }, VideoCodec.H264, QualityPreset.VisuallyLosslessCq14);
@@ -196,7 +200,7 @@ public sealed class EncoderCommandBuilderTests
         Assert.Contains("-r 60", encodeArgs);
         Assert.Contains("-frames:v 180", encodeArgs);
 
-        // 3. Single-pass concat + audio mux trimmed to [trimIn, trimOut]
+        // 3. Single-pass concat + sample-accurate audio mux trimmed to [trimIn, trimOut]
         var muxCmd = EncoderCommandBuilder.BuildConcatAndMuxCommand(
             "ffmpeg.exe", "chunks.txt", "clip.mp4", SampleProbe, settings, enc, null, "out.mp4");
         string muxArgs = string.Join(" ", muxCmd.Arguments);
@@ -205,6 +209,7 @@ public sealed class EncoderCommandBuilderTests
         Assert.Contains("-ss 2 -to 8 -i clip.mp4", muxArgs);
         Assert.Contains("-map 0:v:0 -map 1:a?", muxArgs);
         Assert.Contains("-c:v copy", muxArgs);
+        Assert.Contains("-af asetpts=PTS-STARTPTS -c:a aac -b:a 320k", muxArgs);
         Assert.Contains("-shortest", muxArgs);
     }
 

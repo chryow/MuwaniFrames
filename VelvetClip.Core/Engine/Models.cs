@@ -183,7 +183,9 @@ public sealed record ChunkSegment(
     int SegmentIndex = 1,
     int TotalSegments = 1,
     int ChunkIndexInSegment = 1,
-    int ChunksInSegment = 1)
+    int ChunksInSegment = 1,
+    int ExtractionFps = 0,
+    int ExactExtractionFrames = 0)
 {
     public TimeSpan End => Start + Duration;
     public TimeSpan ExtractionDuration => ExtractionDurationOverride ?? Duration;

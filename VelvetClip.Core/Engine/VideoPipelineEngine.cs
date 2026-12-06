@@ -282,7 +282,7 @@ public sealed class VideoPipelineEngine
                         throw new InvalidOperationException($"Chunk {seg.Index} produced fewer than 2 frames ({actualExtracted}).");
                     }
 
-                    int targetInterpolatedFrames = actualExtracted * plan.RifeMultiplier;
+                    int targetInterpolatedFrames = ComputeExactRifeFrameCount(actualExtracted, plan.RifeMultiplier);
 
                     // Step B: Run rife-ncnn-vulkan on chunk (60% of chunk slice)
                     double rifeStartPct = chunkBase + perChunkSpan * 0.12;
@@ -314,10 +314,10 @@ public sealed class VideoPipelineEngine
                     TryDeleteDirectory(rawFramesDir);
 
                     // Step C: Blend via FFmpeg tmix + explicit frame decimation and encode video-only chunk capped to ExactOutputFrames
-                    double sourceFps = probe.FrameRate > 1.0
-                        ? probe.FrameRate
-                        : actualExtracted / Math.Max(0.1, seg.ExtractionDuration.TotalSeconds);
-                    double interpolatedFps = sourceFps * plan.RifeMultiplier;
+                    double baseFps = seg.ExtractionFps > 0
+                        ? seg.ExtractionFps
+                        : (probe.FrameRate > 1.0 ? probe.FrameRate : 60.0);
+                    double interpolatedFps = baseFps * plan.RifeMultiplier;
 
                     var encodeSpec = EncoderCommandBuilder.BuildEncodeRifeChunkCommand(
                         env.FfmpegPath,
@@ -504,6 +504,13 @@ public sealed class VideoPipelineEngine
         }
 
         progress?.Report(MakeChunkProgress(100, "COMPLETE", lastChunk, TimeSpan.Zero));
+    }
+
+    public static int ComputeExactRifeFrameCount(int extractedFrames, int rifeMultiplier)
+    {
+        int k = Math.Max(2, extractedFrames);
+        int m = Math.Max(1, rifeMultiplier);
+        return (k - 1) * m + 1;
     }
 
     public static async Task WriteConcatListAsync(

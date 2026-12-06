@@ -62,6 +62,15 @@ public static class ChunkPlanner
             effectiveHighFps = sourceFps;
         }
 
+        int baseExtractFps = effectiveRifeMultiplier > 1
+            ? (sourceFps < 45.0 && outputFps == 60 ? 30 : outputFps)
+            : 0;
+
+        if (effectiveRifeMultiplier > 1)
+        {
+            effectiveHighFps = baseExtractFps * effectiveRifeMultiplier;
+        }
+
         int blendFactor = settings.FluidityMode == FluidityMode.NoInterpolation
             ? 1
             : Math.Max(2, (int)Math.Round(effectiveHighFps / outputFps, MidpointRounding.AwayFromZero));
@@ -70,7 +79,8 @@ public static class ChunkPlanner
         // Only non-final chunks *within the same kept segment* receive the 1-frame tail overlap.
         // The final chunk of every segment strictly has zero tail overlap to prevent cross-cut morphing.
         var rawChunks = new List<ChunkSegment>();
-        TimeSpan oneSourceFrame = TimeSpan.FromSeconds(1.0 / sourceFps);
+        double overlapFps = baseExtractFps > 0 ? baseExtractFps : sourceFps;
+        TimeSpan oneSourceFrame = TimeSpan.FromSeconds(1.0 / overlapFps);
         int totalKeptSegments = keptSegments.Count;
 
         for (int segIdx = 0; segIdx < totalKeptSegments; segIdx++)
@@ -111,22 +121,25 @@ public static class ChunkPlanner
                         extractionDuration = kept.End - cursor;
                     }
 
-                    int estimatedFrames = Math.Max(2, (int)Math.Round(extractionDuration.TotalSeconds * sourceFps));
                     int exactOutputFrames = Math.Max(1, (int)Math.Round(chunkDuration.TotalSeconds * outputFps, MidpointRounding.AwayFromZero));
+                    int baseChunkFrames = Math.Max(2, (int)Math.Round(chunkDuration.TotalSeconds * baseExtractFps, MidpointRounding.AwayFromZero));
+                    int exactExtractionFrames = hasTailOverlap ? baseChunkFrames + 1 : baseChunkFrames;
 
                     rawChunks.Add(new ChunkSegment(
                         Index: 0,
                         TotalChunks: 0,
                         Start: cursor,
                         Duration: chunkDuration,
-                        EstimatedSourceFrames: estimatedFrames,
+                        EstimatedSourceFrames: exactExtractionFrames,
                         ExtractionDurationOverride: extractionDuration,
                         HasTailOverlap: hasTailOverlap,
                         ExactOutputFrames: exactOutputFrames,
                         SegmentIndex: segIdx + 1,
                         TotalSegments: totalKeptSegments,
                         ChunkIndexInSegment: c + 1,
-                        ChunksInSegment: chunkCount));
+                        ChunksInSegment: chunkCount,
+                        ExtractionFps: baseExtractFps,
+                        ExactExtractionFrames: exactExtractionFrames));
 
                     cursor = nextEnd;
                 }
