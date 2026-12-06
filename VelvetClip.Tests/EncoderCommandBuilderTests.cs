@@ -170,9 +170,11 @@ public sealed class EncoderCommandBuilderTests
         Assert.True(firstChunk.HasTailOverlap);
         Assert.Equal(180, firstChunk.ExactOutputFrames);
 
-        // 1. Frame extraction: fast PNG compression + 1-frame overlap extraction duration
+        // 1. Frame extraction: FFmpeg 8/9 compatible -fps_mode passthrough + fast PNG compression + 1-frame overlap
         var extractCmd = EncoderCommandBuilder.BuildExtractChunkFramesCommand("ffmpeg.exe", "clip.mp4", firstChunk, "in_dir");
         string extractArgs = string.Join(" ", extractCmd.Arguments);
+        Assert.Contains("-fps_mode passthrough", extractArgs);
+        Assert.DoesNotContain("-vsync", extractArgs);
         Assert.Contains("-c:v png -compression_level 1", extractArgs);
         Assert.Contains($"-t {EncoderCommandBuilder.FormatSeconds(firstChunk.ExtractionDuration.TotalSeconds)}", extractArgs);
 

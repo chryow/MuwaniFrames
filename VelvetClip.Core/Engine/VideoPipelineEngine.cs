@@ -483,7 +483,7 @@ public sealed class VideoPipelineEngine
             ProgressParser.EstimateEta(0.95, stopwatch.Elapsed)));
 
         string concatListPath = Path.Combine(tempRoot, "chunks.txt");
-        var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace("'", "'\\''")}'");
+        var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace('\\', '/').Replace("'", "'\\''")}'");
         await File.WriteAllLinesAsync(concatListPath, concatLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
         var muxSpec = EncoderCommandBuilder.BuildConcatAndMuxCommand(

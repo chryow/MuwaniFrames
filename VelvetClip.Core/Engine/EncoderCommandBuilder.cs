@@ -148,7 +148,7 @@ public static class EncoderCommandBuilder
                 "-ss", FormatSeconds(segment.Start.TotalSeconds),
                 "-t", FormatSeconds(segment.ExtractionDuration.TotalSeconds),
                 "-i", inputPath,
-                "-vsync", "0",
+                "-fps_mode", "passthrough",
                 "-c:v", "png",
                 "-compression_level", "1",
                 outPattern
