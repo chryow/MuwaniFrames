@@ -33,11 +33,21 @@ public sealed class MainForm : Form
     private readonly InkButton _autoSetupBtn;
     private readonly InkButton _recheckBtn;
 
+    // Workspace & Sections
+    private readonly Panel _workspacePanel;
+    private readonly Panel _clipSection;
+    private readonly Panel _controlsGrid;
+    private readonly Panel _renderSection;
+    private readonly Panel _receiptPanel;
+    private readonly Panel _footerPanel;
+    private readonly Label _footerRightLabel;
+
     // Drop Zone + Preview + DaVinci Razor Timeline + Editor Toolbar
     private readonly Panel _previewBox;
     private readonly Label _clipTitleLabel;
     private readonly Label _clipMetaLabel;
     private readonly Label _pipelineNoticeLabel;
+    private readonly Label _shortcutHintLabel;
     private readonly InkButton _loadClipBtn;
     private readonly InkRazorTimeline _razorTimeline;
     private readonly Label _playheadBadgeLabel;
@@ -50,13 +60,21 @@ public sealed class MainForm : Form
     private readonly Label _keptLedgerLabel;
 
     // Left Column: Fluidity Engine
+    private readonly Label _leftHeader;
+    private readonly Label _modeCaption;
     private readonly InkOptionGroup _fluidityModeGroup;
+    private readonly Label _curveCaption;
     private readonly InkOptionGroup _weightCurveGroup;
+    private readonly Label _blurCaption;
     private readonly InkSlider _blurIntensitySlider;
+    private readonly Label _fpsCaption;
     private readonly InkOptionGroup _outputFpsGroup;
 
     // Right Column: Output Quality
+    private readonly Label _rightHeader;
+    private readonly Label _presetCaption;
     private readonly InkOptionGroup _qualityPresetGroup;
+    private readonly Label _codecCaption;
     private readonly InkOptionGroup _codecGroup;
     private readonly InkCheckBox _upscale1440Check;
     private readonly Label _estimateLabel;
@@ -82,9 +100,14 @@ public sealed class MainForm : Form
             await LoadThumbnailFrameAsync(_pendingThumbPosition);
         };
 
+        SuspendLayout();
+
+        const int InitialClientW = 796;
+        const int InitialClientH = 650;
+
         Text = "VelvetClip — Editorial GPU Frame-Blend & Multi-Cut Master Utility";
-        ClientSize = new Size(760, 646);
-        MinimumSize = new Size(776, 684);
+        ClientSize = new Size(InitialClientW, InitialClientH);
+        MinimumSize = new Size(780, 660);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Paper;
         ForeColor = Theme.Ink;
@@ -97,9 +120,8 @@ public sealed class MainForm : Form
         DragDrop += OnFormDragDrop;
 
         // 1. MASTHEAD (#EFECE6, 1px #1A1A1A bottom rule)
-        _mastheadPanel = CreateBufferedPanel(Theme.Surface);
+        _mastheadPanel = CreateBufferedPanel(Theme.Surface, InitialClientW, 52);
         _mastheadPanel.Dock = DockStyle.Top;
-        _mastheadPanel.Height = 50;
         _mastheadPanel.Paint += (_, e) =>
         {
             Theme.DrawHorizontalRule(e.Graphics, 0, _mastheadPanel.Width, _mastheadPanel.Height - 1, Theme.Ink);
@@ -112,6 +134,7 @@ public sealed class MainForm : Form
             ForeColor = Theme.Ink,
             BackColor = Theme.Surface,
             AutoSize = true,
+            UseMnemonic = false,
             Location = new Point(16, 6)
         };
         var subtitleLbl = new Label
@@ -121,13 +144,11 @@ public sealed class MainForm : Form
             ForeColor = Theme.Graphite,
             BackColor = Theme.Surface,
             AutoSize = true,
-            Location = new Point(17, 29)
+            UseMnemonic = false,
+            Location = new Point(17, 30)
         };
 
-        _hardwareBadgePanel = CreateBufferedPanel(Theme.Surface);
-        _hardwareBadgePanel.Size = new Size(320, 26);
-        _hardwareBadgePanel.Location = new Point(424, 12);
-        _hardwareBadgePanel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _hardwareBadgePanel = CreateBufferedPanel(Theme.Surface, 330, 26);
         _hardwareBadgePanel.Cursor = Cursors.Hand;
         _hardwareBadgePanel.Paint += OnPaintHardwareBadge;
 
@@ -136,13 +157,13 @@ public sealed class MainForm : Form
         _mastheadPanel.Controls.Add(_hardwareBadgePanel);
 
         // 2. DEPENDENCY CHECK & GUIDED SETUP STRIP
-        _setupStripPanel = CreateBufferedPanel(Theme.Surface);
+        _setupStripPanel = CreateBufferedPanel(Theme.Surface, InitialClientW, 36);
         _setupStripPanel.Dock = DockStyle.Top;
-        _setupStripPanel.Height = 34;
         _setupStripPanel.Visible = false;
         _hardwareBadgePanel.Click += (_, _) =>
         {
             _setupStripPanel.Visible = !_setupStripPanel.Visible;
+            LayoutAll();
         };
         _setupStripPanel.Paint += (_, e) =>
         {
@@ -155,18 +176,16 @@ public sealed class MainForm : Form
             Font = Theme.MonoSmall,
             ForeColor = Theme.Ink,
             BackColor = Theme.Surface,
-            Location = new Point(16, 9),
-            Size = new Size(410, 18),
-            AutoEllipsis = true
+            UseMnemonic = false,
+            AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft
         };
 
         _openToolsBtn = new InkButton
         {
             Text = "OPEN TOOLS/",
             Font = Theme.MonoSmall,
-            Size = new Size(92, 22),
-            Location = new Point(436, 6),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Size = new Size(94, 24),
             Variant = InkButtonVariant.Secondary
         };
         _openToolsBtn.Click += OnOpenToolsFolder;
@@ -175,9 +194,7 @@ public sealed class MainForm : Form
         {
             Text = "AUTO-SETUP",
             Font = Theme.MonoSmall,
-            Size = new Size(110, 22),
-            Location = new Point(534, 6),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Size = new Size(106, 24),
             Variant = InkButtonVariant.Primary
         };
         _autoSetupBtn.Click += OnAutoSetupTools;
@@ -186,9 +203,7 @@ public sealed class MainForm : Form
         {
             Text = "RE-CHECK",
             Font = Theme.MonoSmall,
-            Size = new Size(80, 22),
-            Location = new Point(650, 6),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Size = new Size(80, 24),
             Variant = InkButtonVariant.Secondary
         };
         _recheckBtn.Click += async (_, _) => await RefreshToolEnvironmentAsync();
@@ -199,12 +214,11 @@ public sealed class MainForm : Form
         _setupStripPanel.Controls.Add(_recheckBtn);
 
         // 3. FOOTER (#EFECE6, 1px #1A1A1A top rule)
-        var footerPanel = CreateBufferedPanel(Theme.Surface);
-        footerPanel.Dock = DockStyle.Bottom;
-        footerPanel.Height = 28;
-        footerPanel.Paint += (_, e) =>
+        _footerPanel = CreateBufferedPanel(Theme.Surface, InitialClientW, 28);
+        _footerPanel.Dock = DockStyle.Bottom;
+        _footerPanel.Paint += (_, e) =>
         {
-            Theme.DrawHorizontalRule(e.Graphics, 0, footerPanel.Width, 0, Theme.Ink);
+            Theme.DrawHorizontalRule(e.Graphics, 0, _footerPanel.Width, 0, Theme.Ink);
         };
 
         var footerLeft = new Label
@@ -214,39 +228,35 @@ public sealed class MainForm : Form
             ForeColor = Theme.Graphite,
             BackColor = Theme.Surface,
             AutoSize = true,
+            UseMnemonic = false,
             Location = new Point(16, 7)
         };
-        var footerRight = new Label
+        _footerRightLabel = new Label
         {
-            Text = "v1.0 // chryow",
+            Text = "v1.1 // chryow",
             Font = Theme.MonoSmall,
             ForeColor = Theme.Ink,
             BackColor = Theme.Surface,
+            UseMnemonic = false,
             TextAlign = ContentAlignment.MiddleRight,
-            Size = new Size(140, 16),
-            Location = new Point(604, 6),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right
+            Size = new Size(140, 16)
         };
-        footerPanel.Controls.Add(footerLeft);
-        footerPanel.Controls.Add(footerRight);
+        _footerPanel.Controls.Add(footerLeft);
+        _footerPanel.Controls.Add(_footerRightLabel);
 
         // 4. MAIN WORKSPACE CONTAINER
-        var workspace = CreateBufferedPanel(Theme.Paper);
-        workspace.Dock = DockStyle.Fill;
+        _workspacePanel = CreateBufferedPanel(Theme.Paper, InitialClientW, InitialClientH - 80);
+        _workspacePanel.Dock = DockStyle.Fill;
 
         // --- SECTION A: DROP ZONE + LIVE FRAME PREVIEW + DAVINCI RAZOR TIMELINE ---
-        var clipSection = CreateBufferedPanel(Theme.Paper);
-        clipSection.Location = new Point(16, 10);
-        clipSection.Size = new Size(728, 162);
-        clipSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        clipSection.Paint += (_, e) =>
+        _clipSection = CreateBufferedPanel(Theme.Paper, InitialClientW - 32, 164);
+        _clipSection.Paint += (_, e) =>
         {
-            Theme.DrawHorizontalRule(e.Graphics, 0, clipSection.Width, clipSection.Height - 1, Theme.Rule);
+            Theme.DrawHorizontalRule(e.Graphics, 0, _clipSection.Width, _clipSection.Height - 1, Theme.Rule);
         };
 
-        _previewBox = CreateBufferedPanel(Theme.Surface);
+        _previewBox = CreateBufferedPanel(Theme.Surface, 150, 84);
         _previewBox.Location = new Point(0, 0);
-        _previewBox.Size = new Size(150, 84);
         _previewBox.Cursor = Cursors.Hand;
         _previewBox.Paint += OnPaintPreviewBox;
         _previewBox.Click += (_, _) => PromptLoadClip();
@@ -257,8 +267,7 @@ public sealed class MainForm : Form
             Font = Theme.MonoMediumBold,
             ForeColor = Theme.Ink,
             BackColor = Theme.Paper,
-            Location = new Point(162, 0),
-            Size = new Size(460, 20),
+            UseMnemonic = false,
             AutoEllipsis = true
         };
 
@@ -266,8 +275,6 @@ public sealed class MainForm : Form
         {
             Text = "LOAD CLIP",
             Size = new Size(96, 24),
-            Location = new Point(632, 0),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
             Variant = InkButtonVariant.Secondary
         };
         _loadClipBtn.Click += (_, _) => PromptLoadClip();
@@ -278,8 +285,7 @@ public sealed class MainForm : Form
             Font = Theme.MonoRegular,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(162, 23),
-            Size = new Size(464, 18),
+            UseMnemonic = false,
             AutoEllipsis = true
         };
 
@@ -289,34 +295,29 @@ public sealed class MainForm : Form
             Font = Theme.MonoSmall,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(162, 44),
-            Size = new Size(566, 16),
+            UseMnemonic = false,
             AutoEllipsis = true
         };
 
-        var shortcutHintLabel = new Label
+        _shortcutHintLabel = new Label
         {
             Text = "KEYS: [B/S] SPLIT  [DEL] CUT/KEEP  [◄/►] ±1F  [SHIFT+◄/►] ±0.5S  [CTRL+Z] UNDO",
             Font = Theme.MonoSmall,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(162, 64),
-            Size = new Size(566, 16),
+            UseMnemonic = false,
             AutoEllipsis = true
         };
 
         _razorTimeline = new InkRazorTimeline
         {
             State = _timelineState,
-            Location = new Point(0, 86),
-            Size = new Size(728, 44),
-            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            Height = 44
         };
         _razorTimeline.StateChanged += (_, _) => OnTimelineStateChanged();
         _razorTimeline.ScrubPreviewRequested += (_, pos) => RequestDebouncedThumbnail(pos);
 
         // Compact Editorial E-Ink Razor Toolbar directly beneath the timeline
-        int tbY = 133;
         _playheadBadgeLabel = new Label
         {
             Text = "PLAYHEAD 00:00.00",
@@ -324,8 +325,8 @@ public sealed class MainForm : Form
             ForeColor = Theme.Ink,
             BackColor = Theme.Surface,
             BorderStyle = BorderStyle.FixedSingle,
+            UseMnemonic = false,
             TextAlign = ContentAlignment.MiddleCenter,
-            Location = new Point(0, tbY),
             Size = new Size(128, 22)
         };
 
@@ -333,7 +334,6 @@ public sealed class MainForm : Form
         {
             Text = "SPLIT (B)",
             Font = Theme.MonoSmall,
-            Location = new Point(132, tbY),
             Size = new Size(72, 22),
             Variant = InkButtonVariant.Primary
         };
@@ -343,7 +343,6 @@ public sealed class MainForm : Form
         {
             Text = "CUT/KEEP (DEL)",
             Font = Theme.MonoSmall,
-            Location = new Point(208, tbY),
             Size = new Size(106, 22),
             Variant = InkButtonVariant.Secondary
         };
@@ -353,7 +352,6 @@ public sealed class MainForm : Form
         {
             Text = "◄ -1F",
             Font = Theme.MonoSmall,
-            Location = new Point(318, tbY),
             Size = new Size(50, 22),
             Variant = InkButtonVariant.Secondary
         };
@@ -363,7 +361,6 @@ public sealed class MainForm : Form
         {
             Text = "+1F ►",
             Font = Theme.MonoSmall,
-            Location = new Point(372, tbY),
             Size = new Size(50, 22),
             Variant = InkButtonVariant.Secondary
         };
@@ -373,7 +370,6 @@ public sealed class MainForm : Form
         {
             Text = "UNDO",
             Font = Theme.MonoSmall,
-            Location = new Point(426, tbY),
             Size = new Size(48, 22),
             Variant = InkButtonVariant.Secondary
         };
@@ -383,7 +379,6 @@ public sealed class MainForm : Form
         {
             Text = "RESET",
             Font = Theme.MonoSmall,
-            Location = new Point(478, tbY),
             Size = new Size(50, 22),
             Variant = InkButtonVariant.Secondary
         };
@@ -395,50 +390,40 @@ public sealed class MainForm : Form
             Font = Theme.MonoSmall,
             ForeColor = Theme.Ink,
             BackColor = Theme.Paper,
+            UseMnemonic = false,
             TextAlign = ContentAlignment.MiddleRight,
-            Location = new Point(532, tbY + 1),
-            Size = new Size(196, 20),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
             AutoEllipsis = true
         };
 
-        clipSection.Controls.AddRange(new Control[]
+        _clipSection.Controls.AddRange(new Control[]
         {
-            _previewBox, _clipTitleLabel, _loadClipBtn, _clipMetaLabel, _pipelineNoticeLabel, shortcutHintLabel,
+            _previewBox, _clipTitleLabel, _loadClipBtn, _clipMetaLabel, _pipelineNoticeLabel, _shortcutHintLabel,
             _razorTimeline, _playheadBadgeLabel, _splitBtn, _toggleCutBtn, _nudgeBackBtn, _nudgeFwdBtn,
             _undoBtn, _resetCutsBtn, _keptLedgerLabel
         });
 
         // --- SECTION B: 2-COLUMN CONTROLS GRID (1px #D4D0C8 center divider) ---
-        var controlsGrid = CreateBufferedPanel(Theme.Paper);
-        controlsGrid.Location = new Point(16, 178);
-        controlsGrid.Size = new Size(728, 248);
-        controlsGrid.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        controlsGrid.Paint += (_, e) =>
+        _controlsGrid = CreateBufferedPanel(Theme.Paper, InitialClientW - 32, 248);
+        _controlsGrid.Paint += (_, e) =>
         {
-            int midX = controlsGrid.Width / 2;
-            Theme.DrawVerticalRule(e.Graphics, midX, 2, controlsGrid.Height - 6, Theme.Rule);
-            Theme.DrawHorizontalRule(e.Graphics, 0, controlsGrid.Width, controlsGrid.Height - 1, Theme.Rule);
+            int midX = _controlsGrid.Width / 2;
+            Theme.DrawVerticalRule(e.Graphics, midX, 2, _controlsGrid.Height - 6, Theme.Rule);
+            Theme.DrawHorizontalRule(e.Graphics, 0, _controlsGrid.Width, _controlsGrid.Height - 1, Theme.Rule);
         };
 
         // LEFT COLUMN: FLUIDITY ENGINE
-        var leftHeader = new Label
+        _leftHeader = new Label
         {
             Text = "FLUIDITY ENGINE",
             Font = Theme.SectionHeaderFont,
             ForeColor = Theme.Ink,
             BackColor = Theme.Paper,
             AutoSize = true,
-            Location = new Point(0, 0)
+            UseMnemonic = false
         };
 
-        var modeCaption = CreateCaption("INTERPOLATION MODE", 0, 24);
-        _fluidityModeGroup = new InkOptionGroup
-        {
-            Vertical = true,
-            Location = new Point(0, 40),
-            Size = new Size(348, 92)
-        };
+        _modeCaption = CreateCaption("INTERPOLATION MODE");
+        _fluidityModeGroup = new InkOptionGroup { Vertical = true, Height = 92 };
         _fluidityModeGroup.SetItems(
             "480FPS BLEND (8X)",
             "240FPS BLEND (4X)",
@@ -450,65 +435,48 @@ public sealed class MainForm : Form
             UpdateDynamicEstimates();
         };
 
-        var curveCaption = CreateCaption("WEIGHT CURVE", 0, 138);
-        _weightCurveGroup = new InkOptionGroup
-        {
-            Vertical = false,
-            Location = new Point(0, 154),
-            Size = new Size(348, 24)
-        };
+        _curveCaption = CreateCaption("WEIGHT CURVE");
+        _weightCurveGroup = new InkOptionGroup { Vertical = false, Height = 24 };
         _weightCurveGroup.SetItems("VEGAS", "GAUSSIAN", "EQUAL");
         _weightCurveGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
 
-        var blurCaption = CreateCaption("BLUR INTENSITY (0.50 – 1.50)", 0, 184);
+        _blurCaption = CreateCaption("BLUR INTENSITY (0.50 – 1.50)");
         _blurIntensitySlider = new InkSlider
         {
             Minimum = 0.5,
             Maximum = 1.5,
             Step = 0.05,
             Value = 1.0,
-            Location = new Point(0, 198),
-            Size = new Size(192, 24)
+            Height = 24
         };
         _blurIntensitySlider.ValueChanged += (_, _) => UpdateDynamicEstimates();
 
-        var fpsCaption = CreateCaption("OUTPUT FPS", 204, 184);
-        _outputFpsGroup = new InkOptionGroup
-        {
-            Vertical = false,
-            Location = new Point(204, 199),
-            Size = new Size(144, 24)
-        };
+        _fpsCaption = CreateCaption("OUTPUT FPS");
+        _outputFpsGroup = new InkOptionGroup { Vertical = false, Height = 24 };
         _outputFpsGroup.SetItems("60", "120");
         _outputFpsGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
 
-        controlsGrid.Controls.AddRange(new Control[]
+        _controlsGrid.Controls.AddRange(new Control[]
         {
-            leftHeader, modeCaption, _fluidityModeGroup,
-            curveCaption, _weightCurveGroup,
-            blurCaption, _blurIntensitySlider,
-            fpsCaption, _outputFpsGroup
+            _leftHeader, _modeCaption, _fluidityModeGroup,
+            _curveCaption, _weightCurveGroup,
+            _blurCaption, _blurIntensitySlider,
+            _fpsCaption, _outputFpsGroup
         });
 
         // RIGHT COLUMN: OUTPUT QUALITY
-        int rx = 380;
-        var rightHeader = new Label
+        _rightHeader = new Label
         {
             Text = "OUTPUT QUALITY",
             Font = Theme.SectionHeaderFont,
             ForeColor = Theme.Ink,
             BackColor = Theme.Paper,
             AutoSize = true,
-            Location = new Point(rx, 0)
+            UseMnemonic = false
         };
 
-        var presetCaption = CreateCaption("EXPORT PROFILE", rx, 24);
-        _qualityPresetGroup = new InkOptionGroup
-        {
-            Vertical = true,
-            Location = new Point(rx, 40),
-            Size = new Size(348, 115)
-        };
+        _presetCaption = CreateCaption("EXPORT PROFILE");
+        _qualityPresetGroup = new InkOptionGroup { Vertical = true, Height = 115 };
         _qualityPresetGroup.SetItems(
             "VISUALLY LOSSLESS CQ14",
             "TRUE LOSSLESS",
@@ -522,21 +490,15 @@ public sealed class MainForm : Form
             UpdateDynamicEstimates();
         };
 
-        var codecCaption = CreateCaption("CODEC", rx, 161);
-        _codecGroup = new InkOptionGroup
-        {
-            Vertical = false,
-            Location = new Point(rx, 176),
-            Size = new Size(156, 24)
-        };
+        _codecCaption = CreateCaption("CODEC");
+        _codecGroup = new InkOptionGroup { Vertical = false, Height = 24 };
         _codecGroup.SetItems("H.264", "HEVC");
         _codecGroup.SelectedIndexChanged += (_, _) => UpdateDynamicEstimates();
 
         _upscale1440Check = new InkCheckBox
         {
             Text = "1440p UPSCALE (YT VP9)",
-            Location = new Point(rx + 168, 177),
-            Size = new Size(180, 22)
+            Height = 22
         };
         _upscale1440Check.CheckedChanged += (_, _) => UpdateDynamicEstimates();
 
@@ -546,22 +508,18 @@ public sealed class MainForm : Form
             Font = Theme.MonoSmall,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Paper,
-            Location = new Point(rx, 210),
-            Size = new Size(348, 26),
+            UseMnemonic = false,
             AutoEllipsis = true
         };
 
-        controlsGrid.Controls.AddRange(new Control[]
+        _controlsGrid.Controls.AddRange(new Control[]
         {
-            rightHeader, presetCaption, _qualityPresetGroup,
-            codecCaption, _codecGroup, _upscale1440Check, _estimateLabel
+            _rightHeader, _presetCaption, _qualityPresetGroup,
+            _codecCaption, _codecGroup, _upscale1440Check, _estimateLabel
         });
 
         // --- SECTION C: RENDER PROGRESS & OUTPUT RECEIPT LEDGER ---
-        var renderSection = CreateBufferedPanel(Theme.Paper);
-        renderSection.Location = new Point(16, 434);
-        renderSection.Size = new Size(728, 86);
-        renderSection.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _renderSection = CreateBufferedPanel(Theme.Paper, InitialClientW - 32, 86);
 
         _renderBtn = new InkButton
         {
@@ -584,18 +542,13 @@ public sealed class MainForm : Form
 
         _progressBar = new InkProgressBar
         {
-            Location = new Point(230, 0),
-            Size = new Size(498, 30),
-            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            Height = 30
         };
 
-        var receiptPanel = CreateBufferedPanel(Theme.Surface);
-        receiptPanel.Location = new Point(0, 42);
-        receiptPanel.Size = new Size(728, 36);
-        receiptPanel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        receiptPanel.Paint += (_, e) =>
+        _receiptPanel = CreateBufferedPanel(Theme.Surface, InitialClientW - 32, 36);
+        _receiptPanel.Paint += (_, e) =>
         {
-            Theme.DrawSharpBorder(e.Graphics, receiptPanel.ClientRectangle, Theme.Rule);
+            Theme.DrawSharpBorder(e.Graphics, _receiptPanel.ClientRectangle, Theme.Rule);
         };
 
         _receiptLabel = new Label
@@ -604,9 +557,9 @@ public sealed class MainForm : Form
             Font = Theme.MonoRegular,
             ForeColor = Theme.Graphite,
             BackColor = Theme.Surface,
-            Location = new Point(10, 9),
-            Size = new Size(598, 18),
-            AutoEllipsis = true
+            UseMnemonic = false,
+            AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft
         };
 
         _openFolderBtn = new InkButton
@@ -614,36 +567,164 @@ public sealed class MainForm : Form
             Text = "OPEN FOLDER",
             Font = Theme.MonoSmall,
             Variant = InkButtonVariant.Secondary,
-            Location = new Point(614, 6),
             Size = new Size(106, 24),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
             Enabled = false
         };
         _openFolderBtn.Click += OnOpenOutputFolder;
 
-        receiptPanel.Controls.Add(_receiptLabel);
-        receiptPanel.Controls.Add(_openFolderBtn);
+        _receiptPanel.Controls.Add(_receiptLabel);
+        _receiptPanel.Controls.Add(_openFolderBtn);
 
-        renderSection.Controls.AddRange(new Control[]
+        _renderSection.Controls.AddRange(new Control[]
         {
-            _renderBtn, _cancelBtn, _progressBar, receiptPanel
+            _renderBtn, _cancelBtn, _progressBar, _receiptPanel
         });
 
-        workspace.Controls.Add(clipSection);
-        workspace.Controls.Add(controlsGrid);
-        workspace.Controls.Add(renderSection);
+        _workspacePanel.Controls.Add(_clipSection);
+        _workspacePanel.Controls.Add(_controlsGrid);
+        _workspacePanel.Controls.Add(_renderSection);
 
-        Controls.Add(workspace);
+        Controls.Add(_workspacePanel);
         Controls.Add(_setupStripPanel);
         Controls.Add(_mastheadPanel);
-        Controls.Add(footerPanel);
+        Controls.Add(_footerPanel);
 
+        ResumeLayout(false);
+
+        // Deterministic responsive layout — eliminates all WinForms Dock+Anchor right-edge drift at any DPI/size
+        Resize += (_, _) => LayoutAll();
+        _mastheadPanel.Resize += (_, _) => LayoutMasthead();
+        _setupStripPanel.Resize += (_, _) => LayoutSetupStrip();
+        _footerPanel.Resize += (_, _) => LayoutFooter();
+        _workspacePanel.Resize += (_, _) => LayoutWorkspace();
+
+        LayoutAll();
         UpdateTimelineToolbarUI();
         UpdateControlAvailability();
         UpdateDynamicEstimates();
 
-        Shown += async (_, _) => await RefreshToolEnvironmentAsync();
+        Shown += async (_, _) =>
+        {
+            LayoutAll();
+            await RefreshToolEnvironmentAsync();
+        };
         FormClosing += (_, _) => CleanupOnClose();
+    }
+
+    private void LayoutAll()
+    {
+        LayoutMasthead();
+        LayoutSetupStrip();
+        LayoutFooter();
+        LayoutWorkspace();
+    }
+
+    private void LayoutMasthead()
+    {
+        int w = _mastheadPanel.ClientSize.Width;
+        int pad = 16;
+        int badgeW = Math.Clamp(w - 310, 260, 360);
+        _hardwareBadgePanel.SetBounds(w - pad - badgeW, (_mastheadPanel.ClientSize.Height - 26) / 2, badgeW, 26);
+        _hardwareBadgePanel.Invalidate();
+    }
+
+    private void LayoutSetupStrip()
+    {
+        int w = _setupStripPanel.ClientSize.Width;
+        int h = _setupStripPanel.ClientSize.Height;
+        int pad = 16;
+        int gap = 6;
+        int btnY = (h - 24) / 2;
+
+        int recheckX = w - pad - _recheckBtn.Width;
+        int autoX = recheckX - gap - _autoSetupBtn.Width;
+        int openX = autoX - gap - _openToolsBtn.Width;
+
+        _recheckBtn.Location = new Point(recheckX, btnY);
+        _autoSetupBtn.Location = new Point(autoX, btnY);
+        _openToolsBtn.Location = new Point(openX, btnY);
+        _setupStatusLabel.SetBounds(pad, 0, Math.Max(100, openX - pad - 10), h - 1);
+    }
+
+    private void LayoutFooter()
+    {
+        int w = _footerPanel.ClientSize.Width;
+        _footerRightLabel.Location = new Point(w - 16 - _footerRightLabel.Width, 6);
+    }
+
+    private void LayoutWorkspace()
+    {
+        int wsW = _workspacePanel.ClientSize.Width;
+        int pad = 16;
+        int contentW = Math.Max(400, wsW - pad * 2);
+
+        // Section A: Clip preview + DaVinci Razor Timeline + Toolbar
+        _clipSection.SetBounds(pad, 10, contentW, 164);
+
+        int infoX = 162;
+        int loadX = contentW - _loadClipBtn.Width;
+        _loadClipBtn.Location = new Point(loadX, 0);
+        _clipTitleLabel.SetBounds(infoX, 0, Math.Max(100, loadX - infoX - 8), 20);
+        _clipMetaLabel.SetBounds(infoX, 23, Math.Max(100, loadX - infoX - 8), 18);
+        _pipelineNoticeLabel.SetBounds(infoX, 44, Math.Max(100, contentW - infoX), 16);
+        _shortcutHintLabel.SetBounds(infoX, 64, Math.Max(100, contentW - infoX), 16);
+
+        _razorTimeline.SetBounds(0, 86, contentW, 44);
+
+        int tbY = 134;
+        int x = 0;
+        int g = 4;
+        _playheadBadgeLabel.Location = new Point(x, tbY); x += _playheadBadgeLabel.Width + g;
+        _splitBtn.Location = new Point(x, tbY); x += _splitBtn.Width + g;
+        _toggleCutBtn.Location = new Point(x, tbY); x += _toggleCutBtn.Width + g;
+        _nudgeBackBtn.Location = new Point(x, tbY); x += _nudgeBackBtn.Width + g;
+        _nudgeFwdBtn.Location = new Point(x, tbY); x += _nudgeFwdBtn.Width + g;
+        _undoBtn.Location = new Point(x, tbY); x += _undoBtn.Width + g;
+        _resetCutsBtn.Location = new Point(x, tbY); x += _resetCutsBtn.Width + 6;
+        _keptLedgerLabel.SetBounds(x, tbY + 1, Math.Max(80, contentW - x), 20);
+
+        // Section B: 2-Column Controls Grid (true 50/50 split around center 1px rule)
+        _controlsGrid.SetBounds(pad, 180, contentW, 248);
+        int midX = contentW / 2;
+        int colGap = 14;
+        int leftW = Math.Max(200, midX - colGap);
+        int rightX = midX + colGap;
+        int rightW = Math.Max(200, contentW - rightX);
+
+        _leftHeader.Location = new Point(0, 0);
+        _modeCaption.Location = new Point(0, 24);
+        _fluidityModeGroup.SetBounds(0, 40, leftW, 92);
+        _curveCaption.Location = new Point(0, 138);
+        _weightCurveGroup.SetBounds(0, 154, leftW, 24);
+        _blurCaption.Location = new Point(0, 184);
+        int fpsW = 128;
+        int sliderW = Math.Max(120, leftW - fpsW - 12);
+        _blurIntensitySlider.SetBounds(0, 198, sliderW, 24);
+        _fpsCaption.Location = new Point(sliderW + 12, 184);
+        _outputFpsGroup.SetBounds(sliderW + 12, 199, fpsW, 24);
+
+        _rightHeader.Location = new Point(rightX, 0);
+        _presetCaption.Location = new Point(rightX, 24);
+        _qualityPresetGroup.SetBounds(rightX, 40, rightW, 115);
+        _codecCaption.Location = new Point(rightX, 161);
+        int codecW = Math.Min(146, rightW / 2 - 6);
+        _codecGroup.SetBounds(rightX, 176, codecW, 24);
+        _upscale1440Check.SetBounds(rightX + codecW + 10, 177, Math.Max(120, rightW - codecW - 10), 22);
+        _estimateLabel.SetBounds(rightX, 210, rightW, 26);
+
+        // Section C: Render Progress & Receipt Ledger
+        _renderSection.SetBounds(pad, 438, contentW, 86);
+        _renderBtn.Location = new Point(0, 0);
+        _cancelBtn.Location = new Point(_renderBtn.Right + 8, 0);
+        int progX = _cancelBtn.Right + 8;
+        _progressBar.SetBounds(progX, 0, Math.Max(120, contentW - progX), 30);
+
+        _receiptPanel.SetBounds(0, 42, contentW, 36);
+        int openFolderX = contentW - 8 - _openFolderBtn.Width;
+        _openFolderBtn.Location = new Point(openFolderX, 6);
+        _receiptLabel.SetBounds(10, 1, Math.Max(100, openFolderX - 18), 34);
+
+        _controlsGrid.Invalidate();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -813,16 +894,17 @@ public sealed class MainForm : Form
         }
     }
 
-    private static Panel CreateBufferedPanel(Color backColor) => new DoubleBufferedPanel { BackColor = backColor };
+    private static Panel CreateBufferedPanel(Color backColor, int width, int height) =>
+        new DoubleBufferedPanel { BackColor = backColor, Size = new Size(width, height) };
 
-    private static Label CreateCaption(string text, int x, int y) => new()
+    private static Label CreateCaption(string text) => new()
     {
         Text = text,
         Font = Theme.MonoSmall,
         ForeColor = Theme.Graphite,
         BackColor = Theme.Paper,
         AutoSize = true,
-        Location = new Point(x, y)
+        UseMnemonic = false
     };
 
     private void OnPaintHardwareBadge(object? sender, PaintEventArgs e)
@@ -842,7 +924,7 @@ public sealed class MainForm : Form
             string before = text[..dotIdx];
             string after = text[(dotIdx + 1)..];
             var fullSize = TextRenderer.MeasureText(g, text, Theme.MonoBold);
-            int startX = Math.Max(6, rect.Width - fullSize.Width - 6);
+            int startX = Math.Max(6, (rect.Width - fullSize.Width) / 2);
 
             var rBefore = new Rectangle(startX, 0, rect.Width - startX, rect.Height);
             TextRenderer.DrawText(g, before, Theme.MonoBold, rBefore, Theme.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
@@ -910,7 +992,7 @@ public sealed class MainForm : Form
             string rifeState = _env.IsRifeArbitraryFpsReady
                 ? $"[ READY · {_env.RifeModelName} ]"
                 : _env.IsRifeReady
-                    ? $"[ LEGACY 2X ONLY · {_env.RifeModelName} — NEED RIFE-V4+ ]"
+                    ? $"[ LEGACY 2X ONLY · {_env.RifeModelName} ]"
                     : "[ MISSING ]";
             _setupStatusLabel.Text = $"FFMPEG {ffmpegState}  ·  RIFE {rifeState}";
             _setupStatusLabel.ForeColor = (_env.IsFfmpegReady && _env.IsRifeArbitraryFpsReady) ? Theme.Ink : Theme.Stamp;
@@ -922,6 +1004,7 @@ public sealed class MainForm : Form
                 ? "AUTO-SETUP"
                 : _env.IsRifeV4Model ? "ALL READY" : "GET RIFE-V4+";
 
+            LayoutAll();
             UpdateDynamicEstimates();
             _logger.Info($"Environment scanned: FFMPEG={ffmpegState}, RIFE={rifeState}, Encoders=[{string.Join(", ", _env.AvailableEncoders)}]");
         }
@@ -930,6 +1013,7 @@ public sealed class MainForm : Form
             _logger.Error("Tool environment scan failed.", ex);
             _setupStatusLabel.Text = $"TOOL SCAN ERROR: {ex.Message}";
             _setupStripPanel.Visible = true;
+            LayoutAll();
         }
     }
 
@@ -958,6 +1042,11 @@ public sealed class MainForm : Form
     }
 
     private async void OnAutoSetupTools(object? sender, EventArgs e)
+    {
+        await RunAutoSetupAsync();
+    }
+
+    private async Task RunAutoSetupAsync()
     {
         if (_env is null || (_env.IsFfmpegReady && _env.IsRifeReady))
         {
@@ -1058,12 +1147,25 @@ public sealed class MainForm : Form
         if (_env is null || !_env.IsFfmpegReady || string.IsNullOrWhiteSpace(_env.FfprobePath))
         {
             _setupStripPanel.Visible = true;
-            MessageBox.Show(
-                "FFmpeg / FFprobe is required to inspect and process clips.\nClick AUTO-SETUP or place ffmpeg.exe and ffprobe.exe inside tools/.",
+            LayoutAll();
+            var choice = MessageBox.Show(
+                "FFmpeg / FFprobe is required to inspect and process clips.\n\nDownload and install FFmpeg & RIFE automatically into tools/ now?",
                 "VelvetClip — FFmpeg Missing",
-                MessageBoxButtons.OK,
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
-            return;
+
+            if (choice == DialogResult.Yes)
+            {
+                await RunAutoSetupAsync();
+                if (_env is null || !_env.IsFfmpegReady || string.IsNullOrWhiteSpace(_env.FfprobePath))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                return;
+            }
         }
 
         try
@@ -1303,11 +1405,16 @@ public sealed class MainForm : Form
         if (_env is null || !_env.IsFfmpegReady)
         {
             _setupStripPanel.Visible = true;
-            MessageBox.Show(
-                "FFmpeg is missing. Click AUTO-SETUP or drop ffmpeg.exe & ffprobe.exe into tools/.",
+            LayoutAll();
+            var choice = MessageBox.Show(
+                "FFmpeg is missing. Download and install FFmpeg & RIFE automatically now?",
                 "VelvetClip — Missing FFmpeg",
-                MessageBoxButtons.OK,
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
+            if (choice == DialogResult.Yes)
+            {
+                await RunAutoSetupAsync();
+            }
             return;
         }
 
@@ -1318,17 +1425,23 @@ public sealed class MainForm : Form
         if (settings.QualityPreset != QualityPreset.InstantCopy && plan.RequiresRife && !_env.IsRifeReady)
         {
             _setupStripPanel.Visible = true;
-            MessageBox.Show(
-                "rife-ncnn-vulkan.exe or its rife-v4.6 model folder is missing.\nClick AUTO-SETUP or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
+            LayoutAll();
+            var choice = MessageBox.Show(
+                "rife-ncnn-vulkan.exe or its rife-v4.6 model folder is missing.\n\nDownload and install RIFE automatically now?",
                 "VelvetClip — Missing RIFE",
-                MessageBoxButtons.OK,
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
+            if (choice == DialogResult.Yes)
+            {
+                await RunAutoSetupAsync();
+            }
             return;
         }
 
         if (settings.QualityPreset != QualityPreset.InstantCopy && plan.RequiresRife && !_env.IsRifeV4Model)
         {
             _setupStripPanel.Visible = true;
+            LayoutAll();
             MessageBox.Show(
                 $"Detected RIFE model '{_env.RifeModelName ?? "unknown"}' is a legacy 2x-only model and does not support arbitrary -n {plan.RifeMultiplier}x interpolation.\n\nInstall a rife-v4+ model (such as rife-v4.6) in tools/models/ or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
                 "VelvetClip — RIFE v4+ Model Required",
