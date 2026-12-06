@@ -292,4 +292,29 @@ public sealed class MultiSegmentEditorTests
         Assert.Contains("2 CLIPS (00:10.7)", line);
         Assert.Contains("CQ14 NVENC", line);
     }
+
+    [Fact]
+    public async Task ConcatListWriter_WritesBomFreeUtf8WithForwardSlashes()
+    {
+        string tempFile = Path.Combine(Path.GetTempPath(), $"velvet_concat_test_{Guid.NewGuid():N}.txt");
+        try
+        {
+            await VideoPipelineEngine.WriteConcatListAsync(
+                tempFile,
+                new[] { @"C:\Users\Wilson\AppData\Local\Temp\seg_001.mp4", @"C:\Users\Wilson\AppData\Local\Temp\seg_002.mp4" });
+
+            byte[] raw = await File.ReadAllBytesAsync(tempFile);
+            // Must NOT start with UTF-8 BOM (EF BB BF) which breaks FFmpeg concat demuxer
+            Assert.False(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF, "chunks.txt must not contain a UTF-8 BOM.");
+            Assert.Equal((byte)'f', raw[0]);
+
+            string text = System.Text.Encoding.UTF8.GetString(raw);
+            Assert.Contains("file 'C:/Users/Wilson/AppData/Local/Temp/seg_001.mp4'\n", text);
+            Assert.Contains("file 'C:/Users/Wilson/AppData/Local/Temp/seg_002.mp4'\n", text);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
 }

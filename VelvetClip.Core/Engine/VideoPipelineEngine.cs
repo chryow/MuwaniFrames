@@ -483,8 +483,7 @@ public sealed class VideoPipelineEngine
             ProgressParser.EstimateEta(0.95, stopwatch.Elapsed)));
 
         string concatListPath = Path.Combine(tempRoot, "chunks.txt");
-        var concatLines = renderedChunkPaths.Select(p => $"file '{p.Replace('\\', '/').Replace("'", "'\\''")}'");
-        await File.WriteAllLinesAsync(concatListPath, concatLines, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        await WriteConcatListAsync(concatListPath, renderedChunkPaths, cancellationToken).ConfigureAwait(false);
 
         var muxSpec = EncoderCommandBuilder.BuildConcatAndMuxCommand(
             ffmpegPath,
@@ -505,6 +504,17 @@ public sealed class VideoPipelineEngine
         }
 
         progress?.Report(MakeChunkProgress(100, "COMPLETE", lastChunk, TimeSpan.Zero));
+    }
+
+    public static async Task WriteConcatListAsync(
+        string concatListPath,
+        IEnumerable<string> chunkPaths,
+        CancellationToken cancellationToken = default)
+    {
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var lines = chunkPaths.Select(p => $"file '{p.Replace('\\', '/').Replace("'", "'\\''")}'");
+        string content = string.Join("\n", lines) + "\n";
+        await File.WriteAllTextAsync(concatListPath, content, utf8NoBom, cancellationToken).ConfigureAwait(false);
     }
 
     private static RenderProgress MakeChunkProgress(double percent, string stageLabel, ChunkSegment? chunk, TimeSpan? eta) =>
