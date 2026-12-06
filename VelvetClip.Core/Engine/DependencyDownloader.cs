@@ -56,7 +56,7 @@ public static partial class DependencyDownloader
                 .ConfigureAwait(false);
         }
 
-        if (!currentStatus.IsRifeReady)
+        if (!currentStatus.IsRifeArbitraryFpsReady)
         {
             await DownloadAndExtractRifeAsync(http, currentStatus.ToolsDirectory, progress, logger, cancellationToken)
                 .ConfigureAwait(false);
@@ -139,6 +139,8 @@ public static partial class DependencyDownloader
         Directory.CreateDirectory(fullToolsDir);
 
         long totalWritten = 0;
+        bool extractedFfmpeg = false;
+        bool extractedFfprobe = false;
         using var archive = ZipFile.OpenRead(zipPath);
         foreach (var entry in archive.Entries)
         {
@@ -150,14 +152,22 @@ public static partial class DependencyDownloader
 
             string normalized = entry.FullName.Replace('\\', '/');
             string fileName = Path.GetFileName(normalized);
-            if (!fileName.Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase) &&
-                !fileName.Equals("ffprobe.exe", StringComparison.OrdinalIgnoreCase))
+            bool isFfmpeg = fileName.Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase);
+            bool isFfprobe = fileName.Equals("ffprobe.exe", StringComparison.OrdinalIgnoreCase);
+            if (!isFfmpeg && !isFfprobe)
             {
                 continue;
             }
 
             string destPath = EnsurePathWithinRoot(Path.Combine(fullToolsDir, fileName), fullToolsDir);
             totalWritten += ExtractEntryBounded(entry, destPath, MaxSingleExtractedBytes, MaxTotalExtractedBytes - totalWritten, ct);
+            if (isFfmpeg) extractedFfmpeg = true;
+            if (isFfprobe) extractedFfprobe = true;
+        }
+
+        if (!extractedFfmpeg || !extractedFfprobe)
+        {
+            throw new InvalidDataException("FFmpeg archive did not contain both ffmpeg.exe and ffprobe.exe.");
         }
     }
 
@@ -169,6 +179,8 @@ public static partial class DependencyDownloader
         Directory.CreateDirectory(fullModelsRoot);
 
         long totalWritten = 0;
+        bool extractedExe = false;
+        bool extractedModel = false;
         using var archive = ZipFile.OpenRead(zipPath);
         foreach (var entry in archive.Entries)
         {
@@ -190,6 +202,10 @@ public static partial class DependencyDownloader
             {
                 string destPath = EnsurePathWithinRoot(Path.Combine(fullToolsDir, fileName), fullToolsDir);
                 totalWritten += ExtractEntryBounded(entry, destPath, MaxSingleExtractedBytes, MaxTotalExtractedBytes - totalWritten, ct);
+                if (fileName.Equals("rife-ncnn-vulkan.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    extractedExe = true;
+                }
             }
             else if (normalized.Contains("/rife-v4", StringComparison.OrdinalIgnoreCase))
             {
@@ -213,7 +229,13 @@ public static partial class DependencyDownloader
 
                 string destPath = EnsurePathWithinRoot(Path.Combine(destDir, fileName), fullModelsRoot);
                 totalWritten += ExtractEntryBounded(entry, destPath, MaxSingleExtractedBytes, MaxTotalExtractedBytes - totalWritten, ct);
+                extractedModel = true;
             }
+        }
+
+        if (!extractedExe || !extractedModel)
+        {
+            throw new InvalidDataException("RIFE archive did not contain rife-ncnn-vulkan.exe and rife-v4+ model weights.");
         }
     }
 

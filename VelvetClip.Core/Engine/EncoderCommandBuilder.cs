@@ -138,6 +138,10 @@ public static class EncoderCommandBuilder
         string framesDir)
     {
         string outPattern = Path.Combine(framesDir, "%08d.png");
+        double durationLimit = segment.ExtractionFps > 0 && segment.ExactExtractionFrames > 0
+            ? segment.ExtractionDuration.TotalSeconds + 0.25
+            : segment.ExtractionDuration.TotalSeconds;
+
         var args = new List<string>
         {
             "-hide_banner",
@@ -145,7 +149,7 @@ public static class EncoderCommandBuilder
             "-y",
             "-ss", FormatSeconds(segment.Start.TotalSeconds),
             "-i", inputPath,
-            "-t", FormatSeconds(segment.ExtractionDuration.TotalSeconds)
+            "-t", FormatSeconds(durationLimit)
         };
 
         if (segment.ExtractionFps > 0)
@@ -526,7 +530,15 @@ public static class EncoderCommandBuilder
 
         if (probe.HasAudio)
         {
-            AppendAudioArgs(args, probe, encoder.ContainerExtension, bitratePlan);
+            if (single.StartSeconds > 0.001 || bitratePlan is not null)
+            {
+                int audioKbps = bitratePlan?.AudioBitrateKbps ?? 320;
+                args.AddRange(new[] { "-af", "asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", $"{audioKbps}k" });
+            }
+            else
+            {
+                AppendAudioArgs(args, probe, encoder.ContainerExtension, bitratePlan);
+            }
         }
         else
         {
@@ -601,9 +613,18 @@ public static class EncoderCommandBuilder
         if (tmixSpec is not null)
         {
             int factor = Math.Max(1, decimationFactor ?? tmixSpec.FrameCount);
-            filters.Add(tmixSpec.FilterExpression);
-            filters.Add($"select='not(mod(n\\,{factor}))'");
-            filters.Add($"setpts=N/({outputFps}*TB)");
+            if (factor > 1)
+            {
+                filters.Add(tmixSpec.FilterExpression);
+                filters.Add($"select='not(mod(n\\,{factor}))'");
+                filters.Add($"setpts=N/({outputFps}*TB)");
+            }
+            else
+            {
+                // Direct Blend on a same-FPS source (e.g. 60fps -> 60fps): lock CFR and blend WITHOUT dropping frames
+                filters.Add($"fps={outputFps}");
+                filters.Add(tmixSpec.FilterExpression);
+            }
         }
         else if (bitratePlan is not null)
         {

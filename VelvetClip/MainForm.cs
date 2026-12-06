@@ -103,11 +103,11 @@ public sealed class MainForm : Form
         SuspendLayout();
 
         const int InitialClientW = 796;
-        const int InitialClientH = 650;
+        const int InitialClientH = 668;
 
         Text = "VelvetClip — Editorial GPU Frame-Blend & Multi-Cut Master Utility";
         ClientSize = new Size(InitialClientW, InitialClientH);
-        MinimumSize = new Size(780, 660);
+        MinimumSize = new Size(796, 690);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Paper;
         ForeColor = Theme.Ink;
@@ -1020,7 +1020,7 @@ public sealed class MainForm : Form
 
             bool needsSetup = !_env.IsFfmpegReady || !_env.IsRifeArbitraryFpsReady;
             _setupStripPanel.Visible = needsSetup;
-            _autoSetupBtn.Enabled = !_env.IsFfmpegReady || !_env.IsRifeReady;
+            _autoSetupBtn.Enabled = needsSetup;
             _autoSetupBtn.Text = (!_env.IsFfmpegReady || !_env.IsRifeReady)
                 ? "AUTO-SETUP"
                 : _env.IsRifeV4Model ? "ALL READY" : "GET RIFE-V4+";
@@ -1069,7 +1069,8 @@ public sealed class MainForm : Form
 
     private async Task RunAutoSetupAsync()
     {
-        if (_env is null || (_env.IsFfmpegReady && _env.IsRifeReady))
+        if (_setupCts is not null || _renderCts is not null ||
+            _env is null || (_env.IsFfmpegReady && _env.IsRifeArbitraryFpsReady))
         {
             return;
         }
@@ -1117,12 +1118,17 @@ public sealed class MainForm : Form
             _recheckBtn.Enabled = true;
             _renderBtn.Enabled = true;
             _cancelBtn.Enabled = false;
+            if (_env is not null)
+            {
+                _autoSetupBtn.Enabled = !_env.IsFfmpegReady || !_env.IsRifeArbitraryFpsReady;
+            }
         }
     }
 
     private void OnFormDragEnter(object? sender, DragEventArgs e)
     {
-        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true &&
+        if (_renderCts is null && _setupCts is null &&
+            e.Data?.GetDataPresent(DataFormats.FileDrop) == true &&
             e.Data.GetData(DataFormats.FileDrop) is string[] files &&
             files.Length > 0 &&
             IsSupportedClip(files[0]))
@@ -1137,6 +1143,11 @@ public sealed class MainForm : Form
 
     private async void OnFormDragDrop(object? sender, DragEventArgs e)
     {
+        if (_renderCts is not null || _setupCts is not null)
+        {
+            return;
+        }
+
         if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0 && IsSupportedClip(files[0]))
         {
             await LoadClipAsync(files[0]);
@@ -1151,6 +1162,11 @@ public sealed class MainForm : Form
 
     private async void PromptLoadClip()
     {
+        if (_renderCts is not null || _setupCts is not null)
+        {
+            return;
+        }
+
         using var ofd = new OpenFileDialog
         {
             Title = "Select Video Clip",
@@ -1218,7 +1234,7 @@ public sealed class MainForm : Form
     private void RequestDebouncedThumbnail(TimeSpan position)
     {
         _pendingThumbPosition = position;
-        _thumbCts?.Cancel();
+        try { _thumbCts?.Cancel(); } catch (ObjectDisposedException) { }
         _thumbDebounceTimer.Stop();
         _thumbDebounceTimer.Start();
     }
@@ -1230,10 +1246,11 @@ public sealed class MainForm : Form
             return;
         }
 
-        _thumbCts?.Cancel();
-        _thumbCts?.Dispose();
-        _thumbCts = new CancellationTokenSource();
-        var token = _thumbCts.Token;
+        try { _thumbCts?.Cancel(); } catch (ObjectDisposedException) { }
+
+        using var cts = new CancellationTokenSource();
+        _thumbCts = cts;
+        var token = cts.Token;
 
         try
         {
@@ -1263,6 +1280,13 @@ public sealed class MainForm : Form
         catch
         {
             // Ignore transient seek failures
+        }
+        finally
+        {
+            if (ReferenceEquals(_thumbCts, cts))
+            {
+                _thumbCts = null;
+            }
         }
     }
 
@@ -1598,10 +1622,9 @@ public sealed class MainForm : Form
 
     private void CleanupOnClose()
     {
-        _renderCts?.Cancel();
-        _setupCts?.Cancel();
-        _thumbCts?.Cancel();
-        _thumbCts?.Dispose();
+        try { _renderCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _setupCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _thumbCts?.Cancel(); } catch (ObjectDisposedException) { }
         _thumbDebounceTimer.Stop();
         _thumbDebounceTimer.Dispose();
         _previewImage?.Dispose();

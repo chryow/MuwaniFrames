@@ -200,10 +200,13 @@ public sealed record ChunkPlan(
     double EffectiveHighFps,
     int BlendFactor,
     string? ShortcutReason,
-    IReadOnlyList<TimeRange>? KeptSegmentsOverride = null)
+    IReadOnlyList<TimeRange>? KeptSegmentsOverride = null,
+    int? DecimationFactorOverride = null)
 {
     public IReadOnlyList<TimeRange> KeptSegments =>
         KeptSegmentsOverride ?? new[] { new TimeRange(TrimStart, TrimEnd) };
+
+    public int DecimationFactor => DecimationFactorOverride ?? BlendFactor;
 
     public TimeSpan TotalDuration =>
         TimeSpan.FromSeconds(KeptSegments.Sum(s => s.DurationSeconds));

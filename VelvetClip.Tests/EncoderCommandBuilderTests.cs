@@ -176,7 +176,7 @@ public sealed class EncoderCommandBuilderTests
         Assert.Contains("-vf fps=60 -fps_mode cfr -frames:v 181", extractArgs);
         Assert.DoesNotContain("-vsync", extractArgs);
         Assert.Contains("-c:v png -compression_level 1", extractArgs);
-        Assert.Contains($"-t {EncoderCommandBuilder.FormatSeconds(firstChunk.ExtractionDuration.TotalSeconds)}", extractArgs);
+        Assert.Contains($"-t {EncoderCommandBuilder.FormatSeconds(firstChunk.ExtractionDuration.TotalSeconds + 0.25)}", extractArgs);
 
         // Exact RIFE interval math: (181 - 1) * 8 + 1 = 1441 frames (zero speed stretch)
         Assert.Equal(1441, VideoPipelineEngine.ComputeExactRifeFrameCount(181, 8));

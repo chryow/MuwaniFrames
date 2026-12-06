@@ -62,8 +62,10 @@ public static class ChunkPlanner
             effectiveHighFps = sourceFps;
         }
 
+        // Lock RIFE extraction to the source's natural CFR tier (30 / 60 / 120) so we repair VFR
+        // without ever pre-duplicating 60fps frames into 120fps before optical flow interpolation.
         int baseExtractFps = effectiveRifeMultiplier > 1
-            ? (sourceFps < 45.0 && outputFps == 60 ? 30 : outputFps)
+            ? (sourceFps < 45.0 ? 30 : sourceFps < 95.0 ? 60 : 120)
             : 0;
 
         if (effectiveRifeMultiplier > 1)
@@ -71,9 +73,15 @@ public static class ChunkPlanner
             effectiveHighFps = baseExtractFps * effectiveRifeMultiplier;
         }
 
+        // DecimationFactor is the exact integer frame drop ratio (e.g. 480->60 = 8, 480->120 = 4, 60->60 DirectBlend = 1).
+        // BlendFactor is the tmix window baseline (always >= 2 when blending is active, 1 for NoInterpolation).
+        int decimationFactor = settings.FluidityMode == FluidityMode.NoInterpolation
+            ? 1
+            : Math.Max(1, (int)Math.Round(effectiveHighFps / outputFps, MidpointRounding.AwayFromZero));
+
         int blendFactor = settings.FluidityMode == FluidityMode.NoInterpolation
             ? 1
-            : Math.Max(2, (int)Math.Round(effectiveHighFps / outputFps, MidpointRounding.AwayFromZero));
+            : Math.Max(2, decimationFactor);
 
         // Plan chunks independently per kept segment.
         // Only non-final chunks *within the same kept segment* receive the 1-frame tail overlap.
@@ -181,6 +189,7 @@ public static class ChunkPlanner
             EffectiveHighFps: effectiveHighFps,
             BlendFactor: blendFactor,
             ShortcutReason: shortcutReason,
-            KeptSegmentsOverride: keptSegments);
+            KeptSegmentsOverride: keptSegments,
+            DecimationFactorOverride: decimationFactor);
     }
 }

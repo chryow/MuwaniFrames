@@ -116,6 +116,11 @@ public sealed class VideoPipelineEngine
             ? EncoderCommandBuilder.BuildDefaultOutputPath(safeInput, settings, encoder)
             : Path.GetFullPath(settings.OutputPath);
 
+        if (outputPath.Equals(safeInput, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Output path cannot overwrite the original source clip.");
+        }
+
         // Mode 3A: Instant Copy Trim (Single kept segment only — multi-cut requires re-encode for frame accuracy)
         if (settings.QualityPreset == QualityPreset.InstantCopy)
         {
@@ -185,7 +190,7 @@ public sealed class VideoPipelineEngine
                 encoder,
                 bitratePlan,
                 outputPath,
-                decimationFactor: tmixSpec is not null ? plan.BlendFactor : null);
+                decimationFactor: tmixSpec is not null ? plan.DecimationFactor : null);
 
             _logger.Info($"Direct render command: {directSpec.ToCommandLineString()}");
 
@@ -329,7 +334,7 @@ public sealed class VideoPipelineEngine
                         bitratePlan,
                         probe.Height,
                         chunkVideoPath,
-                        decimationFactor: plan.BlendFactor,
+                        decimationFactor: plan.DecimationFactor,
                         exactOutputFrames: seg.ExactOutputFrames);
 
                     _logger.Info($"Seg {seg.SegmentIndex}/{seg.TotalSegments} Chunk {seg.ChunkIndexInSegment}/{seg.ChunksInSegment} Encode: {encodeSpec.ToCommandLineString()}");
@@ -421,7 +426,7 @@ public sealed class VideoPipelineEngine
                     encoder,
                     bitratePlan,
                     segPath,
-                    decimationFactor: tmixSpec is not null ? plan.BlendFactor : null);
+                    decimationFactor: tmixSpec is not null ? plan.DecimationFactor : null);
 
                 _logger.Info($"Multi-segment direct render [{seg.SegmentIndex}/{seg.TotalSegments}]: {segSpec.ToCommandLineString()}");
 
