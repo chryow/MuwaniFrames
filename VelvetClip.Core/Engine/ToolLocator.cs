@@ -266,6 +266,7 @@ public static class ToolLocator
                     "-f", "lavfi",
                     "-i", "color=c=black:s=256x256:d=0.04",
                     "-frames:v", "1",
+                    "-pix_fmt", "yuv420p",
                     "-c:v", enc,
                     "-f", "null",
                     "-"

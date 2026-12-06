@@ -611,6 +611,8 @@ public sealed class MainForm : Form
         FormClosing += (_, _) => CleanupOnClose();
     }
 
+    private int S(int px) => (int)Math.Round(px * (DeviceDpi / 96f));
+
     private void LayoutAll()
     {
         LayoutMasthead();
@@ -621,20 +623,28 @@ public sealed class MainForm : Form
 
     private void LayoutMasthead()
     {
+        _mastheadPanel.Height = S(52);
         int w = _mastheadPanel.ClientSize.Width;
-        int pad = 16;
-        int badgeW = Math.Clamp(w - 310, 260, 360);
-        _hardwareBadgePanel.SetBounds(w - pad - badgeW, (_mastheadPanel.ClientSize.Height - 26) / 2, badgeW, 26);
+        int pad = S(16);
+        int badgeH = S(26);
+        int badgeW = Math.Clamp(w - S(310), S(260), S(360));
+        _hardwareBadgePanel.SetBounds(w - pad - badgeW, (_mastheadPanel.ClientSize.Height - badgeH) / 2, badgeW, badgeH);
         _hardwareBadgePanel.Invalidate();
     }
 
     private void LayoutSetupStrip()
     {
+        _setupStripPanel.Height = S(36);
         int w = _setupStripPanel.ClientSize.Width;
         int h = _setupStripPanel.ClientSize.Height;
-        int pad = 16;
-        int gap = 6;
-        int btnY = (h - 24) / 2;
+        int pad = S(16);
+        int gap = S(6);
+        int btnH = S(24);
+        int btnY = (h - btnH) / 2;
+
+        _openToolsBtn.Size = new Size(S(94), btnH);
+        _autoSetupBtn.Size = new Size(S(106), btnH);
+        _recheckBtn.Size = new Size(S(80), btnH);
 
         int recheckX = w - pad - _recheckBtn.Width;
         int autoX = recheckX - gap - _autoSetupBtn.Width;
@@ -643,86 +653,97 @@ public sealed class MainForm : Form
         _recheckBtn.Location = new Point(recheckX, btnY);
         _autoSetupBtn.Location = new Point(autoX, btnY);
         _openToolsBtn.Location = new Point(openX, btnY);
-        _setupStatusLabel.SetBounds(pad, 0, Math.Max(100, openX - pad - 10), h - 1);
+        _setupStatusLabel.SetBounds(pad, 0, Math.Max(S(100), openX - pad - S(10)), h - 1);
     }
 
     private void LayoutFooter()
     {
+        _footerPanel.Height = S(28);
         int w = _footerPanel.ClientSize.Width;
-        _footerRightLabel.Location = new Point(w - 16 - _footerRightLabel.Width, 6);
+        _footerRightLabel.SetBounds(w - S(16) - S(140), S(6), S(140), S(16));
     }
 
     private void LayoutWorkspace()
     {
         int wsW = _workspacePanel.ClientSize.Width;
-        int pad = 16;
-        int contentW = Math.Max(400, wsW - pad * 2);
+        int pad = S(16);
+        int contentW = Math.Max(S(400), wsW - pad * 2);
 
         // Section A: Clip preview + DaVinci Razor Timeline + Toolbar
-        _clipSection.SetBounds(pad, 10, contentW, 164);
+        int clipSecH = S(164);
+        _clipSection.SetBounds(pad, S(10), contentW, clipSecH);
+        _previewBox.SetBounds(0, 0, S(150), S(84));
 
-        int infoX = 162;
+        int infoX = S(162);
+        _loadClipBtn.Size = new Size(S(96), S(24));
         int loadX = contentW - _loadClipBtn.Width;
         _loadClipBtn.Location = new Point(loadX, 0);
-        _clipTitleLabel.SetBounds(infoX, 0, Math.Max(100, loadX - infoX - 8), 20);
-        _clipMetaLabel.SetBounds(infoX, 23, Math.Max(100, loadX - infoX - 8), 18);
-        _pipelineNoticeLabel.SetBounds(infoX, 44, Math.Max(100, contentW - infoX), 16);
-        _shortcutHintLabel.SetBounds(infoX, 64, Math.Max(100, contentW - infoX), 16);
+        _clipTitleLabel.SetBounds(infoX, 0, Math.Max(S(100), loadX - infoX - S(8)), S(20));
+        _clipMetaLabel.SetBounds(infoX, S(23), Math.Max(S(100), loadX - infoX - S(8)), S(18));
+        _pipelineNoticeLabel.SetBounds(infoX, S(44), Math.Max(S(100), contentW - infoX), S(16));
+        _shortcutHintLabel.SetBounds(infoX, S(64), Math.Max(S(100), contentW - infoX), S(16));
 
-        _razorTimeline.SetBounds(0, 86, contentW, 44);
+        _razorTimeline.SetBounds(0, S(86), contentW, S(44));
 
-        int tbY = 134;
+        int tbY = S(134);
+        int tbH = S(22);
         int x = 0;
-        int g = 4;
-        _playheadBadgeLabel.Location = new Point(x, tbY); x += _playheadBadgeLabel.Width + g;
-        _splitBtn.Location = new Point(x, tbY); x += _splitBtn.Width + g;
-        _toggleCutBtn.Location = new Point(x, tbY); x += _toggleCutBtn.Width + g;
-        _nudgeBackBtn.Location = new Point(x, tbY); x += _nudgeBackBtn.Width + g;
-        _nudgeFwdBtn.Location = new Point(x, tbY); x += _nudgeFwdBtn.Width + g;
-        _undoBtn.Location = new Point(x, tbY); x += _undoBtn.Width + g;
-        _resetCutsBtn.Location = new Point(x, tbY); x += _resetCutsBtn.Width + 6;
-        _keptLedgerLabel.SetBounds(x, tbY + 1, Math.Max(80, contentW - x), 20);
+        int g = S(4);
+        _playheadBadgeLabel.SetBounds(x, tbY, S(128), tbH); x += _playheadBadgeLabel.Width + g;
+        _splitBtn.SetBounds(x, tbY, S(72), tbH); x += _splitBtn.Width + g;
+        _toggleCutBtn.SetBounds(x, tbY, S(106), tbH); x += _toggleCutBtn.Width + g;
+        _nudgeBackBtn.SetBounds(x, tbY, S(50), tbH); x += _nudgeBackBtn.Width + g;
+        _nudgeFwdBtn.SetBounds(x, tbY, S(50), tbH); x += _nudgeFwdBtn.Width + g;
+        _undoBtn.SetBounds(x, tbY, S(48), tbH); x += _undoBtn.Width + g;
+        _resetCutsBtn.SetBounds(x, tbY, S(50), tbH); x += _resetCutsBtn.Width + S(6);
+        _keptLedgerLabel.SetBounds(x, tbY + 1, Math.Max(S(80), contentW - x), S(20));
 
         // Section B: 2-Column Controls Grid (true 50/50 split around center 1px rule)
-        _controlsGrid.SetBounds(pad, 180, contentW, 248);
+        int gridY = S(180);
+        int gridH = S(248);
+        _controlsGrid.SetBounds(pad, gridY, contentW, gridH);
         int midX = contentW / 2;
-        int colGap = 14;
-        int leftW = Math.Max(200, midX - colGap);
+        int colGap = S(14);
+        int leftW = Math.Max(S(200), midX - colGap);
         int rightX = midX + colGap;
-        int rightW = Math.Max(200, contentW - rightX);
+        int rightW = Math.Max(S(200), contentW - rightX);
 
         _leftHeader.Location = new Point(0, 0);
-        _modeCaption.Location = new Point(0, 24);
-        _fluidityModeGroup.SetBounds(0, 40, leftW, 92);
-        _curveCaption.Location = new Point(0, 138);
-        _weightCurveGroup.SetBounds(0, 154, leftW, 24);
-        _blurCaption.Location = new Point(0, 184);
-        int fpsW = 128;
-        int sliderW = Math.Max(120, leftW - fpsW - 12);
-        _blurIntensitySlider.SetBounds(0, 198, sliderW, 24);
-        _fpsCaption.Location = new Point(sliderW + 12, 184);
-        _outputFpsGroup.SetBounds(sliderW + 12, 199, fpsW, 24);
+        _modeCaption.Location = new Point(0, S(24));
+        _fluidityModeGroup.SetBounds(0, S(40), leftW, S(92));
+        _curveCaption.Location = new Point(0, S(138));
+        _weightCurveGroup.SetBounds(0, S(154), leftW, S(24));
+        _blurCaption.Location = new Point(0, S(184));
+        int fpsW = S(128);
+        int sliderW = Math.Max(S(120), leftW - fpsW - S(12));
+        _blurIntensitySlider.SetBounds(0, S(198), sliderW, S(24));
+        _fpsCaption.Location = new Point(sliderW + S(12), S(184));
+        _outputFpsGroup.SetBounds(sliderW + S(12), S(199), fpsW, S(24));
 
         _rightHeader.Location = new Point(rightX, 0);
-        _presetCaption.Location = new Point(rightX, 24);
-        _qualityPresetGroup.SetBounds(rightX, 40, rightW, 115);
-        _codecCaption.Location = new Point(rightX, 161);
-        int codecW = Math.Min(146, rightW / 2 - 6);
-        _codecGroup.SetBounds(rightX, 176, codecW, 24);
-        _upscale1440Check.SetBounds(rightX + codecW + 10, 177, Math.Max(120, rightW - codecW - 10), 22);
-        _estimateLabel.SetBounds(rightX, 210, rightW, 26);
+        _presetCaption.Location = new Point(rightX, S(24));
+        _qualityPresetGroup.SetBounds(rightX, S(40), rightW, S(115));
+        _codecCaption.Location = new Point(rightX, S(161));
+        int codecW = Math.Min(S(146), rightW / 2 - S(6));
+        _codecGroup.SetBounds(rightX, S(176), codecW, S(24));
+        _upscale1440Check.SetBounds(rightX + codecW + S(10), S(177), Math.Max(S(120), rightW - codecW - S(10)), S(22));
+        _estimateLabel.SetBounds(rightX, S(210), rightW, S(26));
 
         // Section C: Render Progress & Receipt Ledger
-        _renderSection.SetBounds(pad, 438, contentW, 86);
-        _renderBtn.Location = new Point(0, 0);
-        _cancelBtn.Location = new Point(_renderBtn.Right + 8, 0);
-        int progX = _cancelBtn.Right + 8;
-        _progressBar.SetBounds(progX, 0, Math.Max(120, contentW - progX), 30);
+        int renderY = gridY + gridH + S(10);
+        _renderSection.SetBounds(pad, renderY, contentW, S(86));
+        int actionH = S(30);
+        _renderBtn.SetBounds(0, 0, S(134), actionH);
+        _cancelBtn.SetBounds(_renderBtn.Right + S(8), 0, S(80), actionH);
+        int progX = _cancelBtn.Right + S(8);
+        _progressBar.SetBounds(progX, 0, Math.Max(S(120), contentW - progX), actionH);
 
-        _receiptPanel.SetBounds(0, 42, contentW, 36);
-        int openFolderX = contentW - 8 - _openFolderBtn.Width;
-        _openFolderBtn.Location = new Point(openFolderX, 6);
-        _receiptLabel.SetBounds(10, 1, Math.Max(100, openFolderX - 18), 34);
+        int receiptH = S(36);
+        _receiptPanel.SetBounds(0, S(42), contentW, receiptH);
+        _openFolderBtn.Size = new Size(S(106), S(24));
+        int openFolderX = contentW - S(8) - _openFolderBtn.Width;
+        _openFolderBtn.Location = new Point(openFolderX, (receiptH - _openFolderBtn.Height) / 2);
+        _receiptLabel.SetBounds(S(10), 1, Math.Max(S(100), openFolderX - S(18)), receiptH - 2);
 
         _controlsGrid.Invalidate();
     }

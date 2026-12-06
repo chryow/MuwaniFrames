@@ -175,7 +175,8 @@ public static class EncoderCommandBuilder
                 "-m", modelPath,
                 "-n", clampedFrames.ToString(CultureInfo.InvariantCulture),
                 "-f", "%08d.png"
-            });
+            },
+            WorkingDirectory: Path.GetDirectoryName(rifePath));
     }
 
     /// <summary>
