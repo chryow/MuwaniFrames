@@ -1,4 +1,4 @@
-name: Build & Release VelvetClip
+name: Build & Release MuwaniFrames
 
 on:
   push:
@@ -25,14 +25,14 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Restore dependencies
-        run: dotnet restore VelvetClip.sln
+        run: dotnet restore MuwaniFrames.sln
 
       - name: Run unit tests
-        run: dotnet test VelvetClip.Tests/VelvetClip.Tests.csproj -c Release --no-restore --verbosity normal
+        run: dotnet test MuwaniFrames.Tests/MuwaniFrames.Tests.csproj -c Release --no-restore --verbosity normal
 
       - name: Publish self-contained single-file win-x64 executable
         run: |
-          dotnet publish VelvetClip/VelvetClip.csproj `
+          dotnet publish MuwaniFrames/MuwaniFrames.csproj `
             -c Release `
             -r win-x64 `
             --self-contained true `
@@ -47,17 +47,17 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "publish/win-x64/VelvetClip.exe" "dist/VelvetClip-win-x64.exe"
-          $hash = (Get-FileHash "dist/VelvetClip-win-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  VelvetClip-win-x64.exe" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii -NoNewline
+          Copy-Item "publish/win-x64/MuwaniFrames.exe" "dist/MuwaniFrames-win-x64.exe"
+          $hash = (Get-FileHash "dist/MuwaniFrames-win-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  MuwaniFrames-win-x64.exe" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii -NoNewline
           Get-Content "dist/SHA256SUMS.txt"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: VelvetClip-win-x64
+          name: MuwaniFrames-win-x64
           path: |
-            dist/VelvetClip-win-x64.exe
+            dist/MuwaniFrames-win-x64.exe
             dist/SHA256SUMS.txt
 
   release:
@@ -71,13 +71,13 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: VelvetClip-win-x64
+          name: MuwaniFrames-win-x64
           path: dist
 
       - name: Attach assets to GitHub Release on v* tags
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            dist/VelvetClip-win-x64.exe
+            dist/MuwaniFrames-win-x64.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true

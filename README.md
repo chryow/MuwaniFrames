@@ -1,6 +1,6 @@
-# VelvetClip
+# MuwaniFrames
 
-**VelvetClip** is a lightweight Windows 10/11 desktop video trimmer, high-FPS frame-blending smoother ("400fps+ look"), and GPU-accelerated encoder built in **C# (.NET 8 WinForms)** using the **Editorial E-Ink** design system.
+**MuwaniFrames** is a lightweight Windows 10/11 desktop video trimmer, high-FPS frame-blending smoother ("400fps+ look"), and GPU-accelerated encoder built in **C# (.NET 8 WinForms)** using the **Editorial E-Ink** design system.
 
 ## Features
 
@@ -22,6 +22,6 @@
 ## Building & Testing
 
 ```bash
-dotnet test VelvetClip.Tests/VelvetClip.Tests.csproj
-dotnet build VelvetClip.sln -c Release
+dotnet test MuwaniFrames.Tests/MuwaniFrames.Tests.csproj
+dotnet build MuwaniFrames.sln -c Release
 ```

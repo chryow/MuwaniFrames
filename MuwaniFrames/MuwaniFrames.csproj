@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>MuwaniFrames</RootNamespace>
+    <AssemblyName>MuwaniFrames</AssemblyName>
+    <Version>1.2.0</Version>
+    <Authors>chryow</Authors>
+    <Product>MuwaniFrames</Product>
+    <Description>Lightweight Windows 10/11 desktop video trimmer, high-FPS frame-blending smoother, and GPU-accelerated encoder.</Description>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MuwaniFrames.Core\MuwaniFrames.Core.csproj" />
+  </ItemGroup>
+
+</Project>

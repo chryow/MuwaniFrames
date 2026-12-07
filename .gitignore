@@ -8,11 +8,11 @@ obj/
 TestResults/
 publish/
 
-# VelvetClip runtime artifacts & portable binaries
+# MuwaniFrames runtime artifacts & portable binaries
 tools/
 *.log
 crash.log
-velvetclip.log*
+muwaniframes.log*
 *.tmp
 
 # OS files
