@@ -1360,7 +1360,7 @@ public sealed class MainForm : Form
         }
         else if (wantsRifeMulti && hasLegacyRifeOnly)
         {
-            _pipelineNoticeLabel.Text = $"WARNING: '{_env!.RifeModelName}' IS 2X-ONLY — INSTALL RIFE-V4.6+ IN TOOLS/MODELS/ FOR 4X/8X";
+            _pipelineNoticeLabel.Text = $"'{_env!.RifeModelName}' IS 2X-ONLY — CLICK GET RIFE-V4+ ABOVE FOR 4X/8X";
             _pipelineNoticeLabel.ForeColor = Theme.Stamp;
         }
         else if (preset == QualityPreset.InstantCopy)
@@ -1487,11 +1487,15 @@ public sealed class MainForm : Form
         {
             _setupStripPanel.Visible = true;
             LayoutAll();
-            MessageBox.Show(
-                $"Detected RIFE model '{_env.RifeModelName ?? "unknown"}' is a legacy 2x-only model and does not support arbitrary -n {plan.RifeMultiplier}x interpolation.\n\nInstall a rife-v4+ model (such as rife-v4.6) in tools/models/ or switch Fluidity Mode to DIRECT BLEND / NO INTERPOLATION.",
-                "MuwaniFrames — RIFE v4+ Model Required",
-                MessageBoxButtons.OK,
+            var choice = MessageBox.Show(
+                $"Detected RIFE model '{_env.RifeModelName ?? "unknown"}' only supports 2x interpolation, while this mode needs {plan.RifeMultiplier}x.\n\nDownload and upgrade to RIFE v4.6 automatically now?",
+                "MuwaniFrames — RIFE v4+ Upgrade Available",
+                MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
+            if (choice == DialogResult.Yes)
+            {
+                await RunAutoSetupAsync();
+            }
             return;
         }
 
