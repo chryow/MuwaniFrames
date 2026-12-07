@@ -121,6 +121,12 @@ public sealed class VideoPipelineEngine
             throw new InvalidOperationException("Output path cannot overwrite the original source clip.");
         }
 
+        string? outputDir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            Directory.CreateDirectory(outputDir);
+        }
+
         // Mode 3A: Instant Copy Trim (Single kept segment only — multi-cut requires re-encode for frame accuracy)
         if (settings.QualityPreset == QualityPreset.InstantCopy)
         {

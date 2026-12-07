@@ -43,7 +43,9 @@ Lightweight Windows app for smooth 480fps-look frame blending (RIFE + `tmix`), q
 - **`1440p UPSCALE (YT VP9)`** — upscales 1080p clips to 1440p so YouTube assigns a higher-bitrate encoder.
 
 ### Render Bar
-- **`RENDER CLIP`** — exports the clip next to your original file (never overwrites the source).
+- **`OUTPUT FOLDER`** — pick where rendered videos are saved (remembers your choice; if not set, saves next to the original clip).
+- **`DEFAULT`** — clears the custom output folder and goes back to saving next to the original clip.
+- **`RENDER CLIP`** — starts rendering (never overwrites the original file).
 - **`CANCEL`** — stops FFmpeg/RIFE immediately and deletes temp files.
 - **`OPEN FOLDER`** — opens File Explorer with your rendered clip highlighted.
 

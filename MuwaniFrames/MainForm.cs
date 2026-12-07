@@ -15,6 +15,7 @@ public sealed class MainForm : Form
     private ToolEnvironmentStatus? _env;
     private VideoProbeInfo? _probe;
     private string? _lastOutputPath;
+    private string? _customOutputDirectory;
     private Image? _previewImage;
     private bool _multiCutCopyNoticeActive;
 
@@ -38,6 +39,7 @@ public sealed class MainForm : Form
     private readonly Panel _clipSection;
     private readonly Panel _controlsGrid;
     private readonly Panel _renderSection;
+    private readonly Panel _outputDirPanel;
     private readonly Panel _receiptPanel;
     private readonly Panel _footerPanel;
     private readonly Label _footerRightLabel;
@@ -79,7 +81,10 @@ public sealed class MainForm : Form
     private readonly InkCheckBox _upscale1440Check;
     private readonly Label _estimateLabel;
 
-    // Render Progress & Receipt Ledger
+    // Output Folder, Render Progress & Receipt Ledger
+    private readonly Label _outputDirLabel;
+    private readonly InkButton _chooseOutputDirBtn;
+    private readonly InkButton _resetOutputDirBtn;
     private readonly InkButton _renderBtn;
     private readonly InkButton _cancelBtn;
     private readonly InkProgressBar _progressBar;
@@ -92,6 +97,7 @@ public sealed class MainForm : Form
     {
         _logger = logger;
         _engine = new VideoPipelineEngine(logger);
+        _customOutputDirectory = UserSettingsStore.LoadOutputDirectory();
 
         _thumbDebounceTimer = new System.Windows.Forms.Timer { Interval = 100 };
         _thumbDebounceTimer.Tick += async (_, _) =>
@@ -103,11 +109,11 @@ public sealed class MainForm : Form
         SuspendLayout();
 
         const int InitialClientW = 796;
-        const int InitialClientH = 668;
+        const int InitialClientH = 696;
 
         Text = "MuwaniFrames — Editorial GPU Frame-Blend & Multi-Cut Master Utility";
         ClientSize = new Size(InitialClientW, InitialClientH);
-        MinimumSize = new Size(796, 690);
+        MinimumSize = new Size(796, 718);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Paper;
         ForeColor = Theme.Ink;
@@ -518,14 +524,54 @@ public sealed class MainForm : Form
             _codecCaption, _codecGroup, _upscale1440Check, _estimateLabel
         });
 
-        // --- SECTION C: RENDER PROGRESS & OUTPUT RECEIPT LEDGER ---
-        _renderSection = CreateBufferedPanel(Theme.Paper, InitialClientW - 32, 86);
+        // --- SECTION C: OUTPUT FOLDER, RENDER PROGRESS & RECEIPT LEDGER ---
+        _renderSection = CreateBufferedPanel(Theme.Paper, InitialClientW - 32, 114);
+
+        _outputDirPanel = CreateBufferedPanel(Theme.Surface, InitialClientW - 32, 28);
+        _outputDirPanel.Paint += (_, e) =>
+        {
+            Theme.DrawSharpBorder(e.Graphics, _outputDirPanel.ClientRectangle, Theme.Rule);
+        };
+
+        _outputDirLabel = new Label
+        {
+            Text = "OUTPUT: SAME AS SOURCE CLIP (DEFAULT)",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Surface,
+            UseMnemonic = false,
+            AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+
+        _chooseOutputDirBtn = new InkButton
+        {
+            Text = "OUTPUT FOLDER",
+            Font = Theme.MonoSmall,
+            Variant = InkButtonVariant.Secondary,
+            Size = new Size(108, 20)
+        };
+        _chooseOutputDirBtn.Click += OnChooseOutputFolder;
+
+        _resetOutputDirBtn = new InkButton
+        {
+            Text = "DEFAULT",
+            Font = Theme.MonoSmall,
+            Variant = InkButtonVariant.Secondary,
+            Size = new Size(64, 20),
+            Enabled = false
+        };
+        _resetOutputDirBtn.Click += OnResetOutputFolder;
+
+        _outputDirPanel.Controls.Add(_outputDirLabel);
+        _outputDirPanel.Controls.Add(_chooseOutputDirBtn);
+        _outputDirPanel.Controls.Add(_resetOutputDirBtn);
 
         _renderBtn = new InkButton
         {
             Text = "RENDER CLIP",
             Variant = InkButtonVariant.Primary,
-            Location = new Point(0, 0),
+            Location = new Point(0, 36),
             Size = new Size(134, 30)
         };
         _renderBtn.Click += OnRenderClicked;
@@ -534,7 +580,7 @@ public sealed class MainForm : Form
         {
             Text = "CANCEL",
             Variant = InkButtonVariant.Stamp,
-            Location = new Point(142, 0),
+            Location = new Point(142, 36),
             Size = new Size(80, 30),
             Enabled = false
         };
@@ -577,7 +623,7 @@ public sealed class MainForm : Form
 
         _renderSection.Controls.AddRange(new Control[]
         {
-            _renderBtn, _cancelBtn, _progressBar, _receiptPanel
+            _outputDirPanel, _renderBtn, _cancelBtn, _progressBar, _receiptPanel
         });
 
         _workspacePanel.Controls.Add(_clipSection);
@@ -599,6 +645,7 @@ public sealed class MainForm : Form
         _workspacePanel.Resize += (_, _) => LayoutWorkspace();
 
         LayoutAll();
+        UpdateOutputDirectoryUI();
         UpdateTimelineToolbarUI();
         UpdateControlAvailability();
         UpdateDynamicEstimates();
@@ -729,17 +776,31 @@ public sealed class MainForm : Form
         _upscale1440Check.SetBounds(rightX + codecW + S(10), S(177), Math.Max(S(120), rightW - codecW - S(10)), S(22));
         _estimateLabel.SetBounds(rightX, S(210), rightW, S(26));
 
-        // Section C: Render Progress & Receipt Ledger
+        // Section C: Output Folder, Render Progress & Receipt Ledger
         int renderY = gridY + gridH + S(10);
-        _renderSection.SetBounds(pad, renderY, contentW, S(86));
+        _renderSection.SetBounds(pad, renderY, contentW, S(114));
+
+        int outDirH = S(28);
+        _outputDirPanel.SetBounds(0, 0, contentW, outDirH);
+        int outBtnH = S(20);
+        int outBtnY = (outDirH - outBtnH) / 2;
+        _resetOutputDirBtn.Size = new Size(S(64), outBtnH);
+        _chooseOutputDirBtn.Size = new Size(S(108), outBtnH);
+        int resetOutX = contentW - S(6) - _resetOutputDirBtn.Width;
+        int chooseOutX = resetOutX - S(6) - _chooseOutputDirBtn.Width;
+        _resetOutputDirBtn.Location = new Point(resetOutX, outBtnY);
+        _chooseOutputDirBtn.Location = new Point(chooseOutX, outBtnY);
+        _outputDirLabel.SetBounds(S(10), 1, Math.Max(S(100), chooseOutX - S(18)), outDirH - 2);
+
+        int actionY = outDirH + S(8);
         int actionH = S(30);
-        _renderBtn.SetBounds(0, 0, S(134), actionH);
-        _cancelBtn.SetBounds(_renderBtn.Right + S(8), 0, S(80), actionH);
+        _renderBtn.SetBounds(0, actionY, S(134), actionH);
+        _cancelBtn.SetBounds(_renderBtn.Right + S(8), actionY, S(80), actionH);
         int progX = _cancelBtn.Right + S(8);
-        _progressBar.SetBounds(progX, 0, Math.Max(S(120), contentW - progX), actionH);
+        _progressBar.SetBounds(progX, actionY, Math.Max(S(120), contentW - progX), actionH);
 
         int receiptH = S(36);
-        _receiptPanel.SetBounds(0, S(42), contentW, receiptH);
+        _receiptPanel.SetBounds(0, actionY + actionH + S(8), contentW, receiptH);
         _openFolderBtn.Size = new Size(S(106), S(24));
         int openFolderX = contentW - S(8) - _openFolderBtn.Width;
         _openFolderBtn.Location = new Point(openFolderX, (receiptH - _openFolderBtn.Height) / 2);
@@ -1216,6 +1277,7 @@ public sealed class MainForm : Form
             _multiCutCopyNoticeActive = false;
             _timelineState.LoadClip(_probe.Duration.TotalSeconds);
             _razorTimeline.Invalidate();
+            UpdateOutputDirectoryUI();
             UpdateTimelineToolbarUI();
             UpdateDynamicEstimates();
             RequestDebouncedThumbnail(TimeSpan.Zero);
@@ -1435,7 +1497,22 @@ public sealed class MainForm : Form
             UpscaleTo1440p = _upscale1440Check.Checked
         };
 
-        string outPath = EncoderCommandBuilder.BuildDefaultOutputPath(_probe.FilePath, draft, encoder);
+        string? targetDir = null;
+        if (!string.IsNullOrWhiteSpace(_customOutputDirectory))
+        {
+            if (Directory.Exists(_customOutputDirectory))
+            {
+                targetDir = _customOutputDirectory;
+            }
+            else
+            {
+                _logger.Warn($"Custom output folder no longer exists ('{_customOutputDirectory}'); falling back to source clip folder.");
+                _customOutputDirectory = null;
+                UpdateOutputDirectoryUI();
+            }
+        }
+
+        string outPath = EncoderCommandBuilder.BuildDefaultOutputPath(_probe.FilePath, draft, encoder, targetDir);
         return draft with { OutputPath = outPath };
     }
 
@@ -1559,9 +1636,11 @@ public sealed class MainForm : Form
         _loadClipBtn.Enabled = !isRendering;
         _razorTimeline.Enabled = !isRendering;
         _qualityPresetGroup.Enabled = !isRendering;
+        _chooseOutputDirBtn.Enabled = !isRendering;
 
         if (isRendering)
         {
+            _resetOutputDirBtn.Enabled = false;
             _splitBtn.Enabled = false;
             _toggleCutBtn.Enabled = false;
             _nudgeBackBtn.Enabled = false;
@@ -1577,9 +1656,106 @@ public sealed class MainForm : Form
         }
         else
         {
+            UpdateOutputDirectoryUI();
             UpdateTimelineToolbarUI();
             UpdateControlAvailability();
         }
+    }
+
+    private void OnChooseOutputFolder(object? sender, EventArgs e)
+    {
+        if (_renderCts is not null)
+        {
+            return;
+        }
+
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Select folder for rendered videos",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true
+        };
+
+        if (!string.IsNullOrWhiteSpace(_customOutputDirectory) && Directory.Exists(_customOutputDirectory))
+        {
+            dlg.InitialDirectory = _customOutputDirectory;
+        }
+        else if (_probe is not null)
+        {
+            string? clipDir = Path.GetDirectoryName(_probe.FilePath);
+            if (!string.IsNullOrWhiteSpace(clipDir) && Directory.Exists(clipDir))
+            {
+                dlg.InitialDirectory = clipDir;
+            }
+        }
+        else
+        {
+            string videosDir = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            if (!string.IsNullOrWhiteSpace(videosDir) && Directory.Exists(videosDir))
+            {
+                dlg.InitialDirectory = videosDir;
+            }
+        }
+
+        if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+        {
+            _customOutputDirectory = Path.GetFullPath(dlg.SelectedPath);
+            try
+            {
+                UserSettingsStore.SaveOutputDirectory(_customOutputDirectory);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Could not persist output folder preference: {ex.Message}");
+            }
+            UpdateOutputDirectoryUI();
+            _logger.Info($"Custom output folder selected: {_customOutputDirectory}");
+        }
+    }
+
+    private void OnResetOutputFolder(object? sender, EventArgs e)
+    {
+        if (_renderCts is not null)
+        {
+            return;
+        }
+
+        _customOutputDirectory = null;
+        try
+        {
+            UserSettingsStore.SaveOutputDirectory(null);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Could not clear output folder preference: {ex.Message}");
+        }
+        UpdateOutputDirectoryUI();
+        _logger.Info("Output folder reset to default (same folder as source clip).");
+    }
+
+    private void UpdateOutputDirectoryUI()
+    {
+        bool hasCustom = !string.IsNullOrWhiteSpace(_customOutputDirectory);
+        if (hasCustom)
+        {
+            _outputDirLabel.Text = $"OUTPUT: {_customOutputDirectory}";
+            _outputDirLabel.ForeColor = Theme.Ink;
+        }
+        else if (_probe is not null)
+        {
+            string clipDir = Path.GetDirectoryName(_probe.FilePath) ?? string.Empty;
+            _outputDirLabel.Text = string.IsNullOrWhiteSpace(clipDir)
+                ? "OUTPUT: SAME AS SOURCE CLIP (DEFAULT)"
+                : $"OUTPUT: SAME AS SOURCE ({clipDir})";
+            _outputDirLabel.ForeColor = Theme.Graphite;
+        }
+        else
+        {
+            _outputDirLabel.Text = "OUTPUT: SAME AS SOURCE CLIP (DEFAULT)";
+            _outputDirLabel.ForeColor = Theme.Graphite;
+        }
+
+        _resetOutputDirBtn.Enabled = hasCustom && _renderCts is null;
     }
 
     private void OnOpenOutputFolder(object? sender, EventArgs e)

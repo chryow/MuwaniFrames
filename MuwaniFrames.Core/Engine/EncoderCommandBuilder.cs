@@ -825,9 +825,12 @@ public static class EncoderCommandBuilder
     public static string BuildDefaultOutputPath(
         string inputPath,
         RenderSettings settings,
-        EncoderSelection encoder)
+        EncoderSelection encoder,
+        string? customOutputDirectory = null)
     {
-        string dir = Path.GetDirectoryName(inputPath) ?? Environment.CurrentDirectory;
+        string dir = !string.IsNullOrWhiteSpace(customOutputDirectory)
+            ? Path.GetFullPath(customOutputDirectory.Trim())
+            : Path.GetDirectoryName(inputPath) ?? Environment.CurrentDirectory;
         string stem = Path.GetFileNameWithoutExtension(inputPath);
 
         string suffix = settings.QualityPreset switch

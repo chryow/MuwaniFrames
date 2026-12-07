@@ -216,4 +216,69 @@ public sealed class PipelineRegressionTests
             if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void BuildDefaultOutputPath_UsesCustomFolderWhenSet_AndDefaultsToInputFolderOtherwise()
+    {
+        string inputDir = Path.Combine(Path.GetTempPath(), "muwani_src_dir");
+        string customDir = Path.Combine(Path.GetTempPath(), "muwani_custom_out");
+        string inputClip = Path.Combine(inputDir, "clutch.mp4");
+        var settings = new RenderSettings
+        {
+            InputPath = inputClip,
+            OutputPath = string.Empty,
+            OutputFps = 60,
+            FluidityMode = FluidityMode.Blend480Fps8x,
+            QualityPreset = QualityPreset.VisuallyLosslessCq14
+        };
+        var encoder = new EncoderSelection(GpuEncoderKind.Nvenc, "h264_nvenc", ".mp4", "NVENC");
+
+        string defaultPath = EncoderCommandBuilder.BuildDefaultOutputPath(inputClip, settings, encoder, null);
+        Assert.Equal(Path.Combine(inputDir, "clutch_muwani_60fps.mp4"), defaultPath);
+
+        string whitespacePath = EncoderCommandBuilder.BuildDefaultOutputPath(inputClip, settings, encoder, "   ");
+        Assert.Equal(Path.Combine(inputDir, "clutch_muwani_60fps.mp4"), whitespacePath);
+
+        string customPath = EncoderCommandBuilder.BuildDefaultOutputPath(inputClip, settings, encoder, customDir);
+        Assert.Equal(Path.Combine(Path.GetFullPath(customDir), "clutch_muwani_60fps.mp4"), customPath);
+    }
+
+    [Fact]
+    public void UserSettingsStore_PersistsClearsAndFallsBackWhenDirectoryRemoved()
+    {
+        string workDir = Path.Combine(Path.GetTempPath(), $"muwani_settings_{Guid.NewGuid():N}");
+        string targetDir = Path.Combine(workDir, "renders");
+        string settingsFile = Path.Combine(workDir, "settings.json");
+
+        try
+        {
+            Directory.CreateDirectory(targetDir);
+
+            // Initially unset
+            Assert.Null(UserSettingsStore.LoadOutputDirectory(settingsFile));
+
+            // Save & load existing folder
+            UserSettingsStore.SaveOutputDirectory(targetDir, settingsFile);
+            Assert.Equal(Path.GetFullPath(targetDir), UserSettingsStore.LoadOutputDirectory(settingsFile));
+
+            // Reject invalid control characters
+            Assert.Throws<ArgumentException>(() => UserSettingsStore.SaveOutputDirectory(targetDir + "\n", settingsFile));
+
+            // If saved directory disappears, gracefully fall back to null (default)
+            Directory.Delete(targetDir);
+            Assert.Null(UserSettingsStore.LoadOutputDirectory(settingsFile));
+
+            // Recreate, save, then explicitly clear back to default
+            Directory.CreateDirectory(targetDir);
+            UserSettingsStore.SaveOutputDirectory(targetDir, settingsFile);
+            Assert.Equal(Path.GetFullPath(targetDir), UserSettingsStore.LoadOutputDirectory(settingsFile));
+
+            UserSettingsStore.SaveOutputDirectory(null, settingsFile);
+            Assert.Null(UserSettingsStore.LoadOutputDirectory(settingsFile));
+        }
+        finally
+        {
+            if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
+        }
+    }
 }

@@ -10,7 +10,7 @@
     <LangVersion>latest</LangVersion>
     <RootNamespace>MuwaniFrames</RootNamespace>
     <AssemblyName>MuwaniFrames</AssemblyName>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Authors>chryow</Authors>
     <Product>MuwaniFrames</Product>
     <Description>Lightweight Windows 10/11 desktop video trimmer, high-FPS frame-blending smoother, and GPU-accelerated encoder.</Description>
