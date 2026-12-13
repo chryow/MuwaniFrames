@@ -195,7 +195,7 @@ public sealed class EncoderCommandBuilderTests
         int inputIdx = encodeCmd.Arguments.ToList().IndexOf("-i");
         Assert.True(startNumIdx >= 0 && startNumIdx < inputIdx, "-start_number 1 must precede -i");
         Assert.Contains("-start_number 1 -framerate 480 -i", encodeArgs);
-        Assert.Contains($"{tmix.FilterExpression},select='not(mod(n\\,8))',setpts=N/(60*TB),scale=2560:1440:flags=lanczos", encodeArgs);
+        Assert.Contains($"{tmix.FilterExpression},select='not(mod(n\\,8))',setpts=N/(60*TB),scale=-2:1440:flags=lanczos", encodeArgs);
         Assert.Contains("-an", encodeArgs);
         Assert.Contains("-r 60", encodeArgs);
         Assert.Contains("-frames:v 180", encodeArgs);
@@ -285,7 +285,7 @@ public sealed class EncoderCommandBuilderTests
         }
 
         // Verify sharp 2560x1440 Lanczos upscale filter was applied in the RIFE chunk encode command
-        Assert.Contains("scale=2560:1440:flags=lanczos", string.Join(" ", commands[5].Arguments));
+        Assert.Contains("scale=-2:1440:flags=lanczos", string.Join(" ", commands[5].Arguments));
 
         // Verify Instant Copy uses -c copy
         Assert.Contains("-c copy", string.Join(" ", commands[7].Arguments));

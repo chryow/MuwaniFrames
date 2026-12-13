@@ -158,7 +158,7 @@ public sealed class VideoPipelineEngine
         // Compute optional Discord/Share bitrate plan using TotalKeptDuration across all kept segments
         double? capMb = BitrateCalculator.GetTargetSizeMbForPreset(settings.QualityPreset);
         BitratePlan? bitratePlan = capMb.HasValue
-            ? BitrateCalculator.Calculate(capMb.Value, plan.TotalDuration, probe.Height, probe.HasAudio)
+            ? BitrateCalculator.Calculate(capMb.Value, plan.TotalDuration, probe.Height, probe.HasAudio, probe.Width)
             : null;
 
         TmixFilterSpec? tmixSpec = settings.FluidityMode == FluidityMode.NoInterpolation
@@ -341,7 +341,8 @@ public sealed class VideoPipelineEngine
                         probe.Height,
                         chunkVideoPath,
                         decimationFactor: plan.DecimationFactor,
-                        exactOutputFrames: seg.ExactOutputFrames);
+                        exactOutputFrames: seg.ExactOutputFrames,
+                        sourceWidth: probe.Width);
 
                     _logger.Info($"Seg {seg.SegmentIndex}/{seg.TotalSegments} Chunk {seg.ChunkIndexInSegment}/{seg.ChunksInSegment} Encode: {encodeSpec.ToCommandLineString()}");
 

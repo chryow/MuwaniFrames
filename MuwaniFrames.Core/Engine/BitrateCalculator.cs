@@ -28,7 +28,8 @@ public static class BitrateCalculator
         double targetSizeMb,
         TimeSpan trimmedDuration,
         int sourceHeight,
-        bool hasAudio = true)
+        bool hasAudio = true,
+        int? sourceWidth = null)
     {
         if (targetSizeMb <= 0)
         {
@@ -57,10 +58,14 @@ public static class BitrateCalculator
         int maxRateKbps = (int)Math.Round(videoBitrateKbps * 1.15);
         int bufSizeKbps = (int)Math.Round(videoBitrateKbps * 1.5);
 
-        bool shouldDownscaleTo720p = sourceHeight > 720 && videoBitrateKbps < Fluidity720pThresholdKbps;
+        int shortSide = sourceWidth.HasValue && sourceWidth.Value > 0
+            ? Math.Min(sourceWidth.Value, sourceHeight)
+            : sourceHeight;
+
+        bool shouldDownscaleTo720p = shortSide > 720 && videoBitrateKbps < Fluidity720pThresholdKbps;
         int? targetHeight = shouldDownscaleTo720p ? 720 : null;
 
-        string resTag = shouldDownscaleTo720p ? "720p AUTO-STEP" : $"{sourceHeight}p NATIVE";
+        string resTag = shouldDownscaleTo720p ? "720p AUTO-STEP" : $"{shortSide}p NATIVE";
         string summary = $"{videoBitrateKbps / 1000.0:0.00} Mbps · 60fps CFR · {resTag} (Audio {audioBitrateKbps}k)";
 
         return new BitratePlan(

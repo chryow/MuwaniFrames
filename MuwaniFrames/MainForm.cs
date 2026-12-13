@@ -1453,8 +1453,9 @@ public sealed class MainForm : Form
         {
             var dur = _timelineState.HasClip ? _timelineState.TotalKeptDuration : TimeSpan.FromSeconds(15);
             int srcH = _probe?.Height ?? 1080;
+            int? srcW = _probe?.Width;
             bool hasAudio = _probe?.HasAudio ?? true;
-            var plan = BitrateCalculator.Calculate(capMb.Value, dur, srcH, hasAudio);
+            var plan = BitrateCalculator.Calculate(capMb.Value, dur, srcH, hasAudio, srcW);
             _estimateLabel.Text = $"EST: {plan.Summary}";
             _estimateLabel.ForeColor = plan.ShouldDownscaleTo720p ? Theme.Stamp : Theme.Ink;
             return;

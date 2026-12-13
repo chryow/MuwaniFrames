@@ -52,6 +52,13 @@ public static class FfprobeParser
             throw new FormatException("Video stream has invalid dimensions.");
         }
 
+        int rotation = GetRotationDegrees(vs);
+        int normalizedRot = ((rotation % 360) + 360) % 360;
+        if (normalizedRot is 90 or 270)
+        {
+            (width, height) = (height, width);
+        }
+
         double fps = ParseFrameRate(GetString(vs, "avg_frame_rate"));
         if (fps <= 0.1 || fps > 2000.0)
         {
@@ -150,6 +157,40 @@ public static class FfprobeParser
             if (val.ValueKind == JsonValueKind.String && int.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s))
                 return s;
         }
+        return 0;
+    }
+
+    private static int GetRotationDegrees(JsonElement stream)
+    {
+        if (stream.TryGetProperty("side_data_list", out var sideData) && sideData.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in sideData.EnumerateArray())
+            {
+                if (entry.TryGetProperty("rotation", out var rot))
+                {
+                    if (rot.ValueKind == JsonValueKind.Number && rot.TryGetDouble(out double deg))
+                    {
+                        return (int)Math.Round(deg);
+                    }
+                    if (rot.ValueKind == JsonValueKind.String &&
+                        double.TryParse(rot.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double sDeg))
+                    {
+                        return (int)Math.Round(sDeg);
+                    }
+                }
+            }
+        }
+
+        if (stream.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Object)
+        {
+            string? rotateTag = GetString(tags, "rotate");
+            if (!string.IsNullOrWhiteSpace(rotateTag) &&
+                double.TryParse(rotateTag, NumberStyles.Float, CultureInfo.InvariantCulture, out double tagDeg))
+            {
+                return (int)Math.Round(tagDeg);
+            }
+        }
+
         return 0;
     }
 

@@ -221,12 +221,13 @@ public static class EncoderCommandBuilder
         int sourceHeight,
         string outputChunkPath,
         int? decimationFactor = null,
-        int? exactOutputFrames = null)
+        int? exactOutputFrames = null,
+        int? sourceWidth = null)
     {
         int effectiveOutputFps = bitratePlan?.EnforcedFps ?? settings.OutputFps;
         int factor = decimationFactor ?? Math.Max(1, (int)Math.Round(interpolatedFps / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero));
         string inputPattern = Path.Combine(interpolatedFramesDir, "%08d.png");
-        string vf = BuildVideoFilterChain(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, sourceHeight);
+        string vf = BuildVideoFilterChain(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, sourceHeight, sourceWidth);
 
         var args = new List<string>
         {
@@ -423,7 +424,7 @@ public static class EncoderCommandBuilder
         int? factor = tmixSpec is not null
             ? (decimationFactor ?? Math.Max(1, (int)Math.Round(probe.FrameRate / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero)))
             : null;
-        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height);
+        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height, probe.Width);
 
         var args = new List<string>
         {
@@ -487,7 +488,7 @@ public static class EncoderCommandBuilder
         int? factor = tmixSpec is not null
             ? (decimationFactor ?? Math.Max(1, (int)Math.Round(probe.FrameRate / Math.Max(1, effectiveOutputFps), MidpointRounding.AwayFromZero)))
             : null;
-        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height);
+        string? vf = BuildVideoFilterChainOrNull(tmixSpec, factor, effectiveOutputFps, settings, bitratePlan, probe.Height, probe.Width);
 
         var single = settings.GetEffectiveKeptSegments(probe.Duration)[0];
 
@@ -594,9 +595,10 @@ public static class EncoderCommandBuilder
         int outputFps,
         RenderSettings settings,
         BitratePlan? bitratePlan,
-        int sourceHeight)
+        int sourceHeight,
+        int? sourceWidth = null)
     {
-        return BuildVideoFilterChainOrNull(tmixSpec, decimationFactor, outputFps, settings, bitratePlan, sourceHeight)
+        return BuildVideoFilterChainOrNull(tmixSpec, decimationFactor, outputFps, settings, bitratePlan, sourceHeight, sourceWidth)
                ?? $"fps={outputFps}";
     }
 
@@ -606,7 +608,8 @@ public static class EncoderCommandBuilder
         int outputFps,
         RenderSettings settings,
         BitratePlan? bitratePlan,
-        int sourceHeight)
+        int sourceHeight,
+        int? sourceWidth = null)
     {
         var filters = new List<string>();
 
@@ -631,14 +634,15 @@ public static class EncoderCommandBuilder
             filters.Add($"fps={outputFps}");
         }
 
-        // Apply scaling AFTER frame decimation so scaling only processes 60/120fps instead of 480fps.
+        // Apply orientation-aware scaling AFTER frame decimation so portrait videos never get stretched to landscape.
+        bool isPortrait = sourceWidth.HasValue && sourceWidth.Value > 0 && sourceHeight > sourceWidth.Value;
         if (bitratePlan?.ShouldDownscaleTo720p == true)
         {
-            filters.Add("scale=-2:720:flags=lanczos");
+            filters.Add(isPortrait ? "scale=720:-2:flags=lanczos" : "scale=-2:720:flags=lanczos");
         }
         else if (settings.UpscaleTo1440p && bitratePlan is null)
         {
-            filters.Add("scale=2560:1440:flags=lanczos");
+            filters.Add(isPortrait ? "scale=1440:-2:flags=lanczos" : "scale=-2:1440:flags=lanczos");
         }
 
         return filters.Count > 0 ? string.Join(",", filters) : null;

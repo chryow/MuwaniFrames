@@ -281,4 +281,204 @@ public sealed class PipelineRegressionTests
             if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void FfprobeParser_SwapsDimensionsForRotatedPortraitVideos()
+    {
+        const string sideDataJson = """
+            {
+              "streams": [
+                {
+                  "codec_type": "video",
+                  "codec_name": "h264",
+                  "width": 1920,
+                  "height": 1080,
+                  "avg_frame_rate": "60/1",
+                  "side_data_list": [
+                    { "side_data_type": "Display Matrix", "rotation": -90 }
+                  ]
+                }
+              ],
+              "format": { "duration": "10.0", "size": "1234567" }
+            }
+            """;
+
+        var rotated = FfprobeParser.Parse(sideDataJson, "phone_clip.mp4");
+        Assert.Equal(1080, rotated.Width);
+        Assert.Equal(1920, rotated.Height);
+
+        const string legacyTagJson = """
+            {
+              "streams": [
+                {
+                  "codec_type": "video",
+                  "codec_name": "h264",
+                  "width": 1920,
+                  "height": 1080,
+                  "avg_frame_rate": "60/1",
+                  "tags": { "rotate": "90" }
+                }
+              ],
+              "format": { "duration": "10.0", "size": "1234567" }
+            }
+            """;
+
+        var legacyRotated = FfprobeParser.Parse(legacyTagJson, "legacy_phone.mov");
+        Assert.Equal(1080, legacyRotated.Width);
+        Assert.Equal(1920, legacyRotated.Height);
+
+        const string upsideDownJson = """
+            {
+              "streams": [
+                {
+                  "codec_type": "video",
+                  "codec_name": "h264",
+                  "width": 1920,
+                  "height": 1080,
+                  "avg_frame_rate": "60/1",
+                  "side_data_list": [
+                    { "side_data_type": "Display Matrix", "rotation": 180 }
+                  ]
+                }
+              ],
+              "format": { "duration": "10.0", "size": "1234567" }
+            }
+            """;
+
+        var upsideDown = FfprobeParser.Parse(upsideDownJson, "upside_down.mp4");
+        Assert.Equal(1920, upsideDown.Width);
+        Assert.Equal(1080, upsideDown.Height);
+    }
+
+    [Fact]
+    public void PortraitScaling_PreservesVerticalAspectRatioFor1440pUpscaleAnd720pDownscale()
+    {
+        var portrait1080 = new VideoProbeInfo(
+            "vertical.mp4", 1080, 1920, 60.0, TimeSpan.FromSeconds(45), 50_000_000, "h264", true, "aac", 192, "yuv420p");
+
+        // 1440p upscale on 1080x1920 portrait must scale width to 1440 (1440x2560), NEVER stretch to 2560x1440
+        var upscaleSettings = new RenderSettings
+        {
+            InputPath = "vertical.mp4",
+            OutputPath = "vertical_1440p.mp4",
+            TrimStart = TimeSpan.Zero,
+            TrimEnd = TimeSpan.FromSeconds(10),
+            FluidityMode = FluidityMode.NoInterpolation,
+            QualityPreset = QualityPreset.VisuallyLosslessCq14,
+            UpscaleTo1440p = true
+        };
+        var enc = new EncoderSelection(GpuEncoderKind.Nvenc, "h264_nvenc", ".mp4", "NVENC");
+        var upscaleCmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg", portrait1080, upscaleSettings, null, enc, null, "vertical_1440p.mp4");
+        Assert.Contains("scale=1440:-2:flags=lanczos", string.Join(" ", upscaleCmd.Arguments));
+        Assert.DoesNotContain("scale=2560:1440", string.Join(" ", upscaleCmd.Arguments));
+
+        // Discord 9.5MB long 1080x1920 portrait clip -> auto-step down to 720x1280 (NOT 406x720!)
+        var portraitCapPlan = BitrateCalculator.Calculate(BitrateCalculator.DiscordCapMb, TimeSpan.FromSeconds(45), 1920, true, sourceWidth: 1080);
+        Assert.True(portraitCapPlan.ShouldDownscaleTo720p);
+        var capSettings = upscaleSettings with { QualityPreset = QualityPreset.Discord9_5Mb, UpscaleTo1440p = false };
+        var capCmd = EncoderCommandBuilder.BuildDirectRenderCommand("ffmpeg", portrait1080, capSettings, null, enc, portraitCapPlan, "vertical_discord.mp4");
+        Assert.Contains("scale=720:-2:flags=lanczos", string.Join(" ", capCmd.Arguments));
+
+        // Portrait 720x1280 clip already has 720p short side -> must NOT trigger 720p auto-downscale
+        var portrait720Plan = BitrateCalculator.Calculate(BitrateCalculator.DiscordCapMb, TimeSpan.FromSeconds(45), 1280, true, sourceWidth: 720);
+        Assert.False(portrait720Plan.ShouldDownscaleTo720p);
+        Assert.Contains("720p NATIVE", portrait720Plan.Summary);
+    }
+
+    [Fact]
+    public async Task LiveEndToEndFfmpeg_PortraitAndRotatedPortrait_PreserveVerticalOrientation()
+    {
+        string? ffmpeg = ToolLocator.LocateBinary("ffmpeg", Path.GetTempPath());
+        string? ffprobe = ToolLocator.LocateBinary("ffprobe", Path.GetTempPath());
+        if (string.IsNullOrWhiteSpace(ffmpeg) || string.IsNullOrWhiteSpace(ffprobe))
+        {
+            return;
+        }
+
+        string workDir = Path.Combine(Path.GetTempPath(), $"muwani_portrait_e2e_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workDir);
+        try
+        {
+            // 1. Native portrait 360x640 clip
+            string nativePortrait = Path.Combine(workDir, "native_portrait.mp4");
+            var genNative = await ProcessRunner.RunBufferedAsync(new ProcessCommandSpec(ffmpeg, new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=360x640:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", nativePortrait
+            }));
+            Assert.Equal(0, genNative.ExitCode);
+
+            // 2. Phone-style rotated portrait clip (stored as 640x360 with Display Matrix rotation=90 -> upright 360x640)
+            string landscapeRaw = Path.Combine(workDir, "landscape_raw.mp4");
+            string rotatedPortrait = Path.Combine(workDir, "rotated_portrait.mp4");
+            var genLand = await ProcessRunner.RunBufferedAsync(new ProcessCommandSpec(ffmpeg, new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", landscapeRaw
+            }));
+            Assert.Equal(0, genLand.ExitCode);
+            var genRot = await ProcessRunner.RunBufferedAsync(new ProcessCommandSpec(ffmpeg, new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-display_rotation", "90", "-i", landscapeRaw, "-c", "copy", rotatedPortrait
+            }));
+            Assert.Equal(0, genRot.ExitCode);
+
+            var logger = new AppLogger(workDir);
+            var engine = new VideoPipelineEngine(logger);
+            var env = new ToolEnvironmentStatus(
+                workDir, ffmpeg, ffprobe, null, null, null,
+                new EncoderSelection(GpuEncoderKind.Software, "libx264", ".mp4", "X264"),
+                new EncoderSelection(GpuEncoderKind.Software, "libx265", ".mp4", "X265"),
+                new[] { "libx264" });
+
+            // Probe rotated portrait -> must report upright 360x640
+            var rotProbe = await engine.ProbeAsync(ffprobe, rotatedPortrait);
+            Assert.Equal(360, rotProbe.Width);
+            Assert.Equal(640, rotProbe.Height);
+
+            // Render rotated portrait with 1440p upscale -> must output 1440x2560 (vertical, NOT 2560x1440!)
+            string upscaleOut = Path.Combine(workDir, "rotated_1440p.mp4");
+            var upscaleSettings = new RenderSettings
+            {
+                InputPath = rotatedPortrait,
+                OutputPath = upscaleOut,
+                TrimStart = TimeSpan.Zero,
+                TrimEnd = TimeSpan.FromSeconds(1),
+                FluidityMode = FluidityMode.NoInterpolation,
+                OutputFps = 30,
+                QualityPreset = QualityPreset.VisuallyLosslessCq14,
+                UpscaleTo1440p = true
+            };
+            await engine.RenderAsync(rotProbe, upscaleSettings, env);
+            var upscaleProbe = await engine.ProbeAsync(ffprobe, upscaleOut);
+            Assert.Equal(1440, upscaleProbe.Width);
+            Assert.Equal(2560, upscaleProbe.Height);
+
+            // Render native portrait with DirectBlend (no upscale) -> must keep exact 360x640
+            var nativeProbe = await engine.ProbeAsync(ffprobe, nativePortrait);
+            string directOut = Path.Combine(workDir, "native_blend.mp4");
+            var directSettings = new RenderSettings
+            {
+                InputPath = nativePortrait,
+                OutputPath = directOut,
+                TrimStart = TimeSpan.Zero,
+                TrimEnd = TimeSpan.FromSeconds(1.5),
+                FluidityMode = FluidityMode.DirectBlend,
+                OutputFps = 30,
+                QualityPreset = QualityPreset.VisuallyLosslessCq14
+            };
+            await engine.RenderAsync(nativeProbe, directSettings, env);
+            var directProbe = await engine.ProbeAsync(ffprobe, directOut);
+            Assert.Equal(360, directProbe.Width);
+            Assert.Equal(640, directProbe.Height);
+        }
+        finally
+        {
+            if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true);
+        }
+    }
 }
